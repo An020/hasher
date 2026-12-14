@@ -234,6 +234,7 @@ struct BatchRun {
 enum BatchRunPurpose {
     CheckAll,
     SaveHashes(BatchExportMode),
+    CreateSha256Checksums,
 }
 
 enum PendingBatchConfirm {
@@ -1423,6 +1424,22 @@ impl HasherApp {
         self.launch_batch_tasks(vec![task], 1, ctx);
     }
 
+    fn batch_primary_button_label(&self) -> std::borrow::Cow<'static, str> {
+        let has_expected_hash = self
+            .batch
+            .rows
+            .iter()
+            .any(|row| !row.expected_input.trim().is_empty());
+        if !self.batch.rows.is_empty() && !has_expected_hash {
+            std::borrow::Cow::Owned(format!(
+                "Create {}",
+                checksum_manifest_filename(self.batch.rows.len())
+            ))
+        } else {
+            std::borrow::Cow::Borrowed("Check All")
+        }
+    }
+
     fn request_check_all(&mut self, ctx: &egui::Context) {
         if self.batch.running.is_some() || self.batch.rows.is_empty() {
             return;
@@ -1439,9 +1456,7 @@ impl HasherApp {
             .filter(|r| !r.expected_input.trim().is_empty())
             .count();
         if filled_count == 0 {
-            self.batch.error_message = Some(
-                "Enter or load at least one expected hash before running Check All.".to_owned(),
-            );
+            self.request_create_batch_checksums_txt(ctx);
             return;
         }
 
@@ -1455,6 +1470,78 @@ impl HasherApp {
         }
 
         self.proceed_check_all_after_missing_check(ctx);
+    }
+
+    fn request_create_batch_checksums_txt(&mut self, ctx: &egui::Context) {
+        if self.batch.running.is_some() || self.batch.rows.is_empty() {
+            return;
+        }
+        self.batch.error_message = None;
+        self.batch.pending_confirm = None;
+        self.batch.pending_save = None;
+        self.batch.pending_export = None;
+
+        let (runnable_count, total_bytes) = self
+            .batch
+            .rows
+            .iter()
+            .filter(|r| {
+                let trimmed = r.expected_input.trim();
+                trimmed.is_empty() || parse_digest_str(trimmed, r.algo_choice.to_override()).is_ok()
+            })
+            .fold((0usize, 0u64), |(cnt, sum), r| {
+                let bytes = std::fs::metadata(&r.path).map_or(r.size_bytes, |m| m.len());
+                (cnt + 1, sum.saturating_add(bytes))
+            });
+
+        if should_warn_large_parallel_batch(runnable_count, total_bytes) {
+            self.batch.pending_confirm = Some(PendingBatchConfirm::LargeParallelBatch {
+                file_count: runnable_count,
+                total_bytes,
+                purpose: BatchRunPurpose::CreateSha256Checksums,
+            });
+            return;
+        }
+
+        let workers = bounded_parallel_workers(total_bytes);
+        self.execute_create_batch_checksums_txt(workers, ctx);
+    }
+
+    fn execute_create_batch_checksums_txt(&mut self, max_workers: usize, ctx: &egui::Context) {
+        self.batch.pending_confirm = None;
+        self.batch.pending_save = None;
+        self.batch.error_message = None;
+        let mut tasks = Vec::new();
+
+        for row in &mut self.batch.rows {
+            let trimmed = row.expected_input.trim();
+            let Some(kind) = (if trimmed.is_empty() {
+                Some(BatchTaskKind::ComputeOnly(HashAlgorithm::Sha256))
+            } else {
+                match parse_digest_str(trimmed, row.algo_choice.to_override()) {
+                    Ok(parsed) => Some(BatchTaskKind::Verify(parsed)),
+                    Err(err) => {
+                        row.state = BatchRowState::Error(format!("Invalid expected hash: {err}"));
+                        None
+                    }
+                }
+            }) else {
+                continue;
+            };
+
+            if let Some(task) = build_batch_task(row, kind) {
+                tasks.push(task);
+            }
+        }
+
+        if tasks.is_empty() {
+            self.batch.pending_export = None;
+            self.batch.error_message = Some("No valid rows are ready to hash.".to_owned());
+            return;
+        }
+
+        self.batch.pending_export = Some(BatchExportMode::ChecksumsTxt);
+        self.launch_batch_tasks(tasks, max_workers, ctx);
     }
 
     fn proceed_check_all_after_missing_check(&mut self, ctx: &egui::Context) {
@@ -2550,15 +2637,23 @@ impl HasherApp {
                         missing_count,
                         filled_count,
                     }) => {
+                        let checksum_name = checksum_manifest_filename(self.batch.rows.len());
                         ui.label(
                             RichText::new(format!(
-                                "{missing_count} file(s) are missing hashes and will be skipped ({filled_count} file(s) ready). Continue anyway?"
+                                "{missing_count} file(s) are missing hashes ({filled_count} file(s) ready). Verify filled rows and compute SHA-256 for empty rows, or skip empty files?"
                             ))
                             .strong()
                             .color(Color32::WHITE),
                         );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
+                            if ui
+                                .button(format!("Verify & Create {checksum_name}"))
+                                .clicked()
+                            {
+                                next_confirm = None;
+                                self.request_create_batch_checksums_txt(ctx);
+                            }
                             if ui.button("Skip Empty & Check").clicked() {
                                 next_confirm = None;
                                 self.proceed_check_all_after_missing_check(ctx);
@@ -2591,6 +2686,9 @@ impl HasherApp {
                                     BatchRunPurpose::SaveHashes(mode) => {
                                         self.execute_batch_compute_for_save(mode, 1, ctx);
                                     }
+                                    BatchRunPurpose::CreateSha256Checksums => {
+                                        self.execute_create_batch_checksums_txt(1, ctx);
+                                    }
                                 }
                             }
                             if ui
@@ -2602,6 +2700,9 @@ impl HasherApp {
                                     BatchRunPurpose::CheckAll => self.execute_check_all(cap, ctx),
                                     BatchRunPurpose::SaveHashes(mode) => {
                                         self.execute_batch_compute_for_save(mode, cap, ctx);
+                                    }
+                                    BatchRunPurpose::CreateSha256Checksums => {
+                                        self.execute_create_batch_checksums_txt(cap, ctx);
                                     }
                                 }
                             }
@@ -2786,8 +2887,9 @@ impl HasherApp {
                             self.request_save_batch(BatchExportMode::CustomHashFile, ctx);
                         }
 
+                        let primary_label = self.batch_primary_button_label();
                         let check_btn = egui::Button::new(
-                            RichText::new("Check All")
+                            RichText::new(primary_label.as_ref())
                                 .size(14.5)
                                 .strong()
                                 .color(Color32::WHITE),
@@ -4829,5 +4931,144 @@ mod tests {
                 .as_deref()
                 .is_some_and(|m| m.contains("files span multiple folders"))
         );
+    }
+
+    fn drain_batch(app: &mut HasherApp, ctx: &eframe::egui::Context) {
+        assert!(app.batch.running.is_some());
+        for _ in 0..100 {
+            app.poll_batch_worker(ctx);
+            if app.batch.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            app.batch.running.is_none(),
+            "batch worker did not finish in time"
+        );
+    }
+
+    #[test]
+    fn batch_check_without_hashes_creates_sha256_checksums_and_partial_fills_empty_rows() {
+        let parent = TempDir::new().expect("tempdir");
+        let folder = parent.path().join("batch_sha256");
+        let sub = folder.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let f1 = folder.join("a.bin");
+        let f2 = sub.join("b.bin");
+        std::fs::write(&f1, b"alpha").expect("write");
+        std::fs::write(&f2, b"beta").expect("write");
+        let h1_sha256 = hash_bytes(b"alpha", HashAlgorithm::Sha256);
+        let h2_sha256 = hash_bytes(b"beta", HashAlgorithm::Sha256);
+        let h1_blake3 = hash_bytes(b"alpha", HashAlgorithm::Blake3);
+        let h2_md5 = hash_bytes(b"beta", HashAlgorithm::Md5);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. Dynamic primary button labels for empty, single, multi, and filled batches.
+        let mut app = HasherApp::from_args(std::iter::empty::<String>());
+        assert_eq!(app.batch_primary_button_label(), "Check All");
+        app.import_batch_paths(std::slice::from_ref(&f1), Some(&folder));
+        assert_eq!(app.batch_primary_button_label(), "Create checksum.txt");
+        app.import_batch_paths(std::slice::from_ref(&f2), Some(&folder));
+        app.batch.last_imported_folder = Some(folder.clone());
+        assert_eq!(app.batch_primary_button_label(), "Create checksums.txt");
+
+        // 2. 0-hash Check All forces SHA-256 on all rows and writes checksums.txt even with auto-save off.
+        app.batch.auto_save_checksums = false;
+        app.batch.rows[0].algo_choice = AlgorithmChoice::Specific(HashAlgorithm::Md5);
+        app.batch.rows[1].algo_choice = AlgorithmChoice::Specific(HashAlgorithm::Blake3);
+        app.batch.rows[1].state =
+            finished_report_state(&f2, HashAlgorithm::Md5, None, h2_md5, true);
+        app.request_check_all(&ctx);
+        drain_batch(&mut app, &ctx);
+        let checksums_path = folder.join("checksums.txt");
+        assert!(checksums_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&checksums_path).expect("read"),
+            format!("sha256:{h1_sha256} ./a.bin\nsha256:{h2_sha256} ./sub/b.bin\n")
+        );
+
+        // 3. Partial-hash prompt -> verify filled row (BLAKE3) + SHA-256 empty row -> checksums.txt.
+        std::fs::remove_file(&checksums_path).expect("remove");
+        app.batch.rows[0].expected_input = h1_blake3.clone();
+        app.batch.rows[0].algo_choice = AlgorithmChoice::Specific(HashAlgorithm::Blake3);
+        app.batch.rows[0].state = BatchRowState::Idle;
+        app.batch.rows[1].expected_input.clear();
+        app.batch.rows[1].algo_choice = AlgorithmChoice::Specific(HashAlgorithm::Md5);
+        app.batch.rows[1].state = BatchRowState::Idle;
+        assert_eq!(app.batch_primary_button_label(), "Check All");
+
+        app.request_check_all(&ctx);
+        assert!(matches!(
+            app.batch.pending_confirm,
+            Some(PendingBatchConfirm::MissingHashes {
+                missing_count: 1,
+                filled_count: 1
+            })
+        ));
+        app.request_create_batch_checksums_txt(&ctx);
+        drain_batch(&mut app, &ctx);
+        assert!(matches!(
+            app.batch.rows[0].state,
+            BatchRowState::Finished(ref rep) if rep.identical && rep.algorithm == "BLAKE3"
+        ));
+        assert!(matches!(
+            app.batch.rows[1].state,
+            BatchRowState::Finished(ref rep) if rep.expected.is_none() && rep.algorithm == "SHA-256"
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&checksums_path).expect("read"),
+            format!("blake3:{h1_blake3} ./a.bin\nsha256:{h2_sha256} ./sub/b.bin\n")
+        );
+
+        // 4. Existing checksums.txt prompts overwrite; partial-hash mismatch triggers quality warning.
+        app.request_create_batch_checksums_txt(&ctx);
+        drain_batch(&mut app, &ctx);
+        assert!(matches!(
+            app.batch.pending_save,
+            Some(PendingBatchSave::OverwriteConfirm { ref primary_path, .. })
+                if primary_path == &checksums_path
+        ));
+
+        app.batch.rows[0].expected_input = "0".repeat(64);
+        app.request_create_batch_checksums_txt(&ctx);
+        drain_batch(&mut app, &ctx);
+        assert!(matches!(
+            app.batch.pending_save,
+            Some(PendingBatchSave::QualityWarning {
+                mismatch_count: 1,
+                incomplete_count: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn batch_check_without_hashes_triggers_large_parallel_warning() {
+        let mut large_app = HasherApp::from_args(std::iter::empty::<String>());
+        let ctx = eframe::egui::Context::default();
+        let per_file = (PARALLEL_LARGE_BATCH_BYTES / 5) + 1024;
+        for idx in 0..PARALLEL_WARN_FILE_COUNT {
+            let p = PathBuf::from(format!("large_no_hash_{idx}.bin"));
+            large_app.batch.rows.push(BatchRow {
+                id: u64::try_from(idx + 1).expect("id"),
+                path: p.clone(),
+                canonical_key: p,
+                relative_label: format!("large_no_hash_{idx}.bin"),
+                size_bytes: per_file,
+                expected_input: String::new(),
+                algo_choice: AlgorithmChoice::Auto,
+                state: BatchRowState::Idle,
+            });
+        }
+        large_app.request_check_all(&ctx);
+        assert!(matches!(
+            large_app.batch.pending_confirm,
+            Some(PendingBatchConfirm::LargeParallelBatch {
+                file_count: 5,
+                purpose: BatchRunPurpose::CreateSha256Checksums,
+                ..
+            })
+        ));
     }
 }
