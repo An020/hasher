@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.1.0](https://github.com/An020/hasher/compare/v1.0.1...v1.1.0) - 2026-12-14
+
+### Added
+
+- *(gui)* generate checksum.txt and checksums.txt with best-algo selection
+- add Linux desktop port and file manager context menus
+
+### Other
+
+- Revise Linux installation instructions in README
+- Update README.md
+- Update README.md
+- Update README.md
+
 ## [1.0.1] - 2026-11-23
 
 ### Features
