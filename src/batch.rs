@@ -45,6 +45,8 @@ pub struct ManifestApplyPlan {
     pub matched_positionally: usize,
     /// Number of parsed entries that could not match any unique or remaining row.
     pub unmatched_entries: usize,
+    /// Number of rows skipped because multiple entries gave conflicting digests for the same algorithm.
+    pub conflicted_rows: usize,
 }
 
 /// Returns `true` when `path` uses a dedicated checksum extension derived from [`HashAlgorithm`]
@@ -237,15 +239,17 @@ fn find_unique_path_match(
     norm_rels: &[String],
     norm_fulls: &[String],
     targets: &[BatchTargetRef<'_>],
-    used_rows: &HashSet<usize>,
+    excluded_rows: Option<&HashSet<usize>>,
 ) -> Option<usize> {
     let norm_entry = normalize_match_path(raw_token);
     if norm_entry.is_empty() {
         return None;
     }
 
+    let is_allowed = |idx: usize| excluded_rows.is_none_or(|excluded| !excluded.contains(&idx));
+
     let mut rel_matches = (0..targets.len()).filter(|&idx| {
-        !used_rows.contains(&idx)
+        is_allowed(idx)
             && (path_matches_suffix(&norm_rels[idx], &norm_entry)
                 || path_matches_suffix(&norm_fulls[idx], &norm_entry))
     });
@@ -257,7 +261,7 @@ fn find_unique_path_match(
     }
 
     let mut base_matches = (0..targets.len()).filter(|&idx| {
-        !used_rows.contains(&idx)
+        is_allowed(idx)
             && targets[idx]
                 .path
                 .file_name()
@@ -268,15 +272,10 @@ fn find_unique_path_match(
     base_matches.next().is_none().then_some(first)
 }
 
-/// Plans assignments of parsed `(Option<filepath>, ParsedDigest)` entries onto `targets`.
-///
-/// Entries carrying a filepath token match by normalized relative path suffix first and fall back
-/// to unique case-insensitive basename matching. Bare entries without filenames fill unassigned
-/// rows positionally in order.
-#[must_use]
-pub fn plan_manifest_assignments(
+fn plan_manifest_assignments_inner(
     targets: &[BatchTargetRef<'_>],
     entries: &[(Option<String>, ParsedDigest)],
+    prefer_best_algo: bool,
 ) -> ManifestApplyPlan {
     let norm_rels: Vec<String> = targets
         .iter()
@@ -289,22 +288,62 @@ pub fn plan_manifest_assignments(
 
     let mut plan = ManifestApplyPlan::default();
     let mut used_rows = HashSet::new();
+    let mut best_by_row: Vec<Option<ParsedDigest>> = vec![None; targets.len()];
+    let mut seen_by_row: Vec<Vec<ParsedDigest>> = vec![Vec::new(); targets.len()];
+    let mut conflicted_rows = vec![false; targets.len()];
     let mut bare_entries = Vec::new();
 
     for (path_opt, parsed) in entries {
         if let Some(raw_token) = path_opt {
+            let excluded = (!prefer_best_algo).then_some(&used_rows);
             if let Some(idx) =
-                find_unique_path_match(raw_token, &norm_rels, &norm_fulls, targets, &used_rows)
+                find_unique_path_match(raw_token, &norm_rels, &norm_fulls, targets, excluded)
             {
-                used_rows.insert(idx);
-                plan.assignments.push((idx, parsed.clone()));
-                plan.matched_by_path += 1;
+                if prefer_best_algo {
+                    if conflicted_rows[idx] {
+                        continue;
+                    }
+                    if seen_by_row[idx]
+                        .iter()
+                        .any(|prev| prev.algorithm == parsed.algorithm && prev.hex != parsed.hex)
+                    {
+                        conflicted_rows[idx] = true;
+                        best_by_row[idx] = None;
+                        plan.conflicted_rows += 1;
+                        continue;
+                    }
+                    seen_by_row[idx].push(parsed.clone());
+                    let replace = best_by_row[idx].as_ref().is_none_or(|prev| {
+                        parsed.algorithm.preference_rank() > prev.algorithm.preference_rank()
+                    });
+                    if best_by_row[idx].is_none() && used_rows.insert(idx) {
+                        plan.matched_by_path += 1;
+                    }
+                    if replace {
+                        best_by_row[idx] = Some(parsed.clone());
+                    }
+                } else {
+                    used_rows.insert(idx);
+                    plan.assignments.push((idx, parsed.clone()));
+                    plan.matched_by_path += 1;
+                }
             } else {
                 plan.unmatched_entries += 1;
             }
         } else {
             bare_entries.push(parsed);
         }
+    }
+
+    if prefer_best_algo {
+        for (idx, digest_opt) in best_by_row.into_iter().enumerate() {
+            if !conflicted_rows[idx]
+                && let Some(digest) = digest_opt
+            {
+                plan.assignments.push((idx, digest));
+            }
+        }
+        plan.matched_by_path = plan.assignments.len();
     }
 
     let mut next_free = 0usize;
@@ -323,6 +362,30 @@ pub fn plan_manifest_assignments(
     }
 
     plan
+}
+
+/// Plans assignments of parsed `(Option<filepath>, ParsedDigest)` entries onto `targets`.
+///
+/// Entries carrying a filepath token match by normalized relative path suffix first and fall back
+/// to unique case-insensitive basename matching. Bare entries without filenames fill unassigned
+/// rows positionally in order.
+#[must_use]
+pub fn plan_manifest_assignments(
+    targets: &[BatchTargetRef<'_>],
+    entries: &[(Option<String>, ParsedDigest)],
+) -> ManifestApplyPlan {
+    plan_manifest_assignments_inner(targets, entries, false)
+}
+
+/// Plans manifest assignments for GUI loading, selecting the highest-priority algorithm per
+/// [`HashAlgorithm::preference_rank`] when multiple entries match one file and rejecting
+/// same-algorithm digest conflicts.
+#[must_use]
+pub fn plan_manifest_assignments_best(
+    targets: &[BatchTargetRef<'_>],
+    entries: &[(Option<String>, ParsedDigest)],
+) -> ManifestApplyPlan {
+    plan_manifest_assignments_inner(targets, entries, true)
 }
 
 /// Returns `true` when queuing `file_count` files totaling `total_bytes` in parallel should warn
@@ -373,6 +436,21 @@ pub fn build_single_hash_filename(target_file: &Path, algo: Option<HashAlgorithm
     format!("{stem}{ext}hash.{suffix}")
 }
 
+fn format_single_hash_file_with_options(
+    target_file: &Path,
+    algo: HashAlgorithm,
+    digest_hex: &str,
+    always_explicit_prefix: bool,
+) -> String {
+    let basename = target_basename(target_file);
+    let hex = digest_hex.trim();
+    if always_explicit_prefix || needs_explicit_prefix(algo) {
+        format!("{}:{hex}  {basename}\n", algo.cli_name())
+    } else {
+        format!("{hex}  {basename}\n")
+    }
+}
+
 /// Formats a single-file hash file line (`<hex>  <basename>\n`, or `<algo>:<hex>  <basename>\n`
 /// when [`needs_explicit_prefix`] is `true`).
 #[must_use]
@@ -381,12 +459,26 @@ pub fn format_single_hash_file_content(
     algo: HashAlgorithm,
     digest_hex: &str,
 ) -> String {
-    let basename = target_basename(target_file);
-    let hex = digest_hex.trim();
-    if needs_explicit_prefix(algo) {
-        format!("{}:{hex}  {basename}\n", algo.cli_name())
+    format_single_hash_file_with_options(target_file, algo, digest_hex, false)
+}
+
+/// Formats a single-file `checksum.txt` line with an explicit `<algo>:<hex>  <basename>\n` prefix.
+#[must_use]
+pub fn format_single_checksum_txt(
+    target_file: &Path,
+    algo: HashAlgorithm,
+    digest_hex: &str,
+) -> String {
+    format_single_hash_file_with_options(target_file, algo, digest_hex, true)
+}
+
+/// Returns `"checksum.txt"` when `file_count <= 1` and `"checksums.txt"` for multi-file batches.
+#[must_use]
+pub const fn checksum_manifest_filename(file_count: usize) -> &'static str {
+    if file_count <= 1 {
+        "checksum.txt"
     } else {
-        format!("{hex}  {basename}\n")
+        "checksums.txt"
     }
 }
 
@@ -442,6 +534,59 @@ pub fn build_folder_hash_filename(
     format!("{folder_label}hash.{ext}")
 }
 
+fn format_batch_manifest_with_options(
+    base_dir: Option<&Path>,
+    items: &[(&Path, HashAlgorithm, &str)],
+    always_explicit_prefix: bool,
+) -> String {
+    let canon_base = base_dir.and_then(|dir| std::fs::canonicalize(dir).ok());
+    let mut out = String::new();
+
+    for &(file_path, algo, digest_hex) in items {
+        let target_token = if let Some(dir) = base_dir {
+            let rel_path = file_path
+                .strip_prefix(dir)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    canon_base.as_ref().and_then(|cb| {
+                        std::fs::canonicalize(file_path)
+                            .ok()
+                            .and_then(|cf| cf.strip_prefix(cb).ok().map(Path::to_path_buf))
+                    })
+                })
+                .unwrap_or_else(|| {
+                    file_path
+                        .file_name()
+                        .map_or_else(|| file_path.to_path_buf(), PathBuf::from)
+                });
+
+            let slash_norm = rel_path.to_string_lossy().replace('\\', "/");
+            let mut rel = slash_norm.as_str();
+            while let Some(rest) = rel.strip_prefix("./") {
+                rel = rest;
+            }
+            rel = rel.trim_start_matches('/');
+            if rel.is_empty() {
+                "./file".to_owned()
+            } else {
+                format!("./{rel}")
+            }
+        } else {
+            file_path.to_string_lossy().replace('\\', "/")
+        };
+
+        let hex = digest_hex.trim();
+        if always_explicit_prefix || needs_explicit_prefix(algo) {
+            let _ = writeln!(out, "{}:{hex} {target_token}", algo.cli_name());
+        } else {
+            let _ = writeln!(out, "{hex} {target_token}");
+        }
+    }
+
+    out
+}
+
 /// Formats batch manifest lines as `<token> ./<rel_path>\n` relative to `base_dir` using forward slashes,
 /// adding an explicit `<algo>:` prefix whenever [`needs_explicit_prefix`] holds.
 #[must_use]
@@ -449,46 +594,17 @@ pub fn format_batch_hash_manifest(
     base_dir: &Path,
     items: &[(&Path, HashAlgorithm, &str)],
 ) -> String {
-    let canon_base = std::fs::canonicalize(base_dir).ok();
-    let mut out = String::new();
+    format_batch_manifest_with_options(Some(base_dir), items, false)
+}
 
-    for &(file_path, algo, digest_hex) in items {
-        let rel_path = file_path
-            .strip_prefix(base_dir)
-            .ok()
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                canon_base.as_ref().and_then(|cb| {
-                    std::fs::canonicalize(file_path)
-                        .ok()
-                        .and_then(|cf| cf.strip_prefix(cb).ok().map(Path::to_path_buf))
-                })
-            })
-            .unwrap_or_else(|| {
-                file_path
-                    .file_name()
-                    .map_or_else(|| file_path.to_path_buf(), PathBuf::from)
-            });
-
-        let slash_norm = rel_path.to_string_lossy().replace('\\', "/");
-        let mut rel = slash_norm.as_str();
-        while let Some(rest) = rel.strip_prefix("./") {
-            rel = rest;
-        }
-        rel = rel.trim_start_matches('/');
-        if rel.is_empty() {
-            rel = "file";
-        }
-
-        let hex = digest_hex.trim();
-        if needs_explicit_prefix(algo) {
-            let _ = writeln!(out, "{}:{hex} ./{rel}", algo.cli_name());
-        } else {
-            let _ = writeln!(out, "{hex} ./{rel}");
-        }
-    }
-
-    out
+/// Formats GUI `checksum.txt` / `checksums.txt` lines with explicit `<algo>:<hex>` prefixes,
+/// writing `./<rel_path>` when `base_dir` is `Some` or full paths when files span unrelated folders.
+#[must_use]
+pub fn format_checksums_manifest(
+    base_dir: Option<&Path>,
+    items: &[(&Path, HashAlgorithm, &str)],
+) -> String {
+    format_batch_manifest_with_options(base_dir, items, true)
 }
 
 /// Result of attempting to write an algorithm-specific hash file with automatic `.txt` fallback.
@@ -580,11 +696,12 @@ mod tests {
     use super::{
         BatchTargetRef, PARALLEL_LARGE_BATCH_BYTES, PARALLEL_WARN_FILE_COUNT, SaveHashOutcome,
         bounded_parallel_workers, build_folder_hash_filename, build_single_hash_filename,
-        common_batch_directory, format_batch_hash_manifest, format_single_hash_file_content,
+        checksum_manifest_filename, common_batch_directory, format_batch_hash_manifest,
+        format_checksums_manifest, format_single_checksum_txt, format_single_hash_file_content,
         hash_file_dialog_extensions, is_dedicated_checksum_extension,
         is_text_or_checksum_extension, natural_cmp, needs_explicit_prefix,
-        plan_manifest_assignments, scan_folder_for_batch, should_warn_large_parallel_batch,
-        write_hash_file_with_fallback,
+        plan_manifest_assignments, plan_manifest_assignments_best, scan_folder_for_batch,
+        should_warn_large_parallel_batch, write_hash_file_with_fallback,
     };
     use crate::algo::{HashAlgorithm, hash_bytes};
     use crate::digest::{ParsedDigest, parse_digest_entries_from_file, parse_digest_from_file};
@@ -993,5 +1110,77 @@ mod tests {
             write_hash_file_with_fallback(&p4, &f4, "fail\n", None),
             SaveHashOutcome::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn checksums_manifest_formats_explicit_prefixes_and_best_algo_plan() {
+        assert_eq!(checksum_manifest_filename(0), "checksum.txt");
+        assert_eq!(checksum_manifest_filename(1), "checksum.txt");
+        assert_eq!(checksum_manifest_filename(2), "checksums.txt");
+
+        let dir = TempDir::new().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let p1 = dir.path().join("one.bin");
+        let p2 = sub.join("two.bin");
+        std::fs::write(&p1, b"1").expect("write");
+        std::fs::write(&p2, b"2").expect("write");
+
+        let h1_sha = hash_bytes(b"1", HashAlgorithm::Sha256);
+        let h1_b3 = hash_bytes(b"1", HashAlgorithm::Blake3);
+        let h2_md5 = hash_bytes(b"2", HashAlgorithm::Md5);
+        let h2_sha = hash_bytes(b"2", HashAlgorithm::Sha256);
+
+        let single_line = format_single_checksum_txt(&p1, HashAlgorithm::Sha256, &h1_sha);
+        assert_eq!(single_line, format!("sha256:{h1_sha}  one.bin\n"));
+
+        let items = [
+            (p1.as_path(), HashAlgorithm::Sha256, h1_sha.as_str()),
+            (p2.as_path(), HashAlgorithm::Md5, h2_md5.as_str()),
+        ];
+        let rel_manifest = format_checksums_manifest(Some(dir.path()), &items);
+        assert_eq!(
+            rel_manifest,
+            format!("sha256:{h1_sha} ./one.bin\nmd5:{h2_md5} ./sub/two.bin\n")
+        );
+
+        let full_manifest = format_checksums_manifest(None, &items);
+        assert!(full_manifest.contains(&format!("sha256:{h1_sha} ")));
+        assert!(full_manifest.contains("one.bin\n"));
+        assert!(full_manifest.contains("sub/two.bin\n"));
+
+        let multi_entries = vec![
+            (
+                Some("./one.bin".to_owned()),
+                sample_digest(&h1_sha, HashAlgorithm::Sha256, true),
+            ),
+            (
+                Some("./one.bin".to_owned()),
+                sample_digest(&h1_b3, HashAlgorithm::Blake3, true),
+            ),
+            (
+                Some("./sub/two.bin".to_owned()),
+                sample_digest(&h2_md5, HashAlgorithm::Md5, true),
+            ),
+            (
+                Some("./sub/two.bin".to_owned()),
+                sample_digest(&h2_sha, HashAlgorithm::Sha256, true),
+            ),
+        ];
+        let targets = [
+            BatchTargetRef {
+                path: &p1,
+                relative_label: "one.bin",
+            },
+            BatchTargetRef {
+                path: &p2,
+                relative_label: "sub/two.bin",
+            },
+        ];
+        let plan = plan_manifest_assignments_best(&targets, &multi_entries);
+        assert_eq!(plan.conflicted_rows, 0);
+        assert_eq!(plan.assignments.len(), 2);
+        assert_eq!(plan.assignments[0].1.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(plan.assignments[1].1.algorithm, HashAlgorithm::Sha256);
     }
 }

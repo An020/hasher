@@ -443,6 +443,87 @@ pub fn parse_digest_from_file(
     Err(DigestError::AmbiguousHashFile)
 }
 
+fn pick_preferred_non_conflicting(
+    candidates: &[ParsedDigest],
+) -> Result<ParsedDigest, DigestError> {
+    if candidates.is_empty() {
+        return Err(DigestError::NoDigestFound);
+    }
+    for (idx, lhs) in candidates.iter().enumerate() {
+        for rhs in &candidates[idx + 1..] {
+            if lhs.algorithm == rhs.algorithm && lhs.hex != rhs.hex {
+                return Err(DigestError::AmbiguousHashFile);
+            }
+        }
+    }
+    candidates
+        .iter()
+        .max_by_key(|d| d.algorithm.preference_rank())
+        .cloned()
+        .ok_or(DigestError::NoDigestFound)
+}
+
+/// Extracts the preferred digest from a `.txt` or checksum file for GUI verification.
+///
+/// When multiple algorithms are listed for the same file (e.g. `BLAKE3` and `SHA-256`), picks the
+/// strongest algorithm by [`HashAlgorithm::preference_rank`], returning
+/// [`DigestError::AmbiguousHashFile`] if two entries specify conflicting digests for the same
+/// algorithm or multiple distinct targets exist without matching `target_file`.
+///
+/// # Errors
+///
+/// Returns [`DigestError::FileTooLarge`] if the file exceeds 1 MiB,
+/// [`DigestError::NoDigestFound`] if no valid digest exists,
+/// [`DigestError::AmbiguousHashFile`] on conflicting or multi-file ambiguity,
+/// or [`DigestError::Io`] on filesystem / UTF-8 decode failure.
+pub fn parse_best_digest_from_file(
+    hash_file: &Path,
+    target_file: Option<&Path>,
+    override_algo: Option<HashAlgorithm>,
+) -> Result<ParsedDigest, DigestError> {
+    let text = read_capped_text(hash_file)?;
+    let entries = extract_entries_from_text(&text, override_algo);
+    if entries.is_empty() {
+        return Err(DigestError::NoDigestFound);
+    }
+
+    if let Some(target_basename) = target_file
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        let matched: Vec<ParsedDigest> = entries
+            .iter()
+            .filter_map(|(name_opt, digest)| {
+                name_opt
+                    .as_deref()
+                    .filter(|name| basenames_match(name, target_basename))
+                    .map(|_| digest.clone())
+            })
+            .collect();
+
+        if !matched.is_empty() {
+            return pick_preferred_non_conflicting(&matched);
+        }
+    }
+
+    let first_named = entries.iter().find_map(|(name_opt, _)| name_opt.as_deref());
+    let all_unnamed = first_named.is_none();
+    let single_named_target = first_named.is_some_and(|first| {
+        entries.iter().all(|(name_opt, _)| {
+            name_opt
+                .as_deref()
+                .is_some_and(|name| basenames_match(name, token_basename(first)))
+        })
+    });
+
+    if all_unnamed || single_named_target {
+        let digests: Vec<ParsedDigest> = entries.into_iter().map(|(_, d)| d).collect();
+        return pick_preferred_non_conflicting(&digests);
+    }
+
+    Err(DigestError::AmbiguousHashFile)
+}
+
 /// Parses every `(PathBuf, ParsedDigest)` entry in a GNU or OpenSSL checksum manifest.
 ///
 /// Enforces the 1 MiB size guard before reading, skips blank lines and `#` comments,
@@ -520,8 +601,9 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::{
-        DigestError, MAX_HASH_FILE_BYTES, parse_checksum_manifest, parse_digest_entries_from_file,
-        parse_digest_entries_from_str, parse_digest_from_file, parse_digest_str,
+        DigestError, MAX_HASH_FILE_BYTES, parse_best_digest_from_file, parse_checksum_manifest,
+        parse_digest_entries_from_file, parse_digest_entries_from_str, parse_digest_from_file,
+        parse_digest_str,
     };
     use crate::algo::HashAlgorithm;
 
@@ -757,5 +839,31 @@ mod tests {
             parse_digest_entries_from_file(large.path(), None),
             Err(DigestError::FileTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn parse_best_digest_prefers_strongest_algo_and_rejects_same_algo_conflict() {
+        let md5_hex = "d41d8cd98f00b204e9800998ecf8427e";
+        let crc_hex = "cbf43926";
+        let mut multi = NamedTempFile::new().expect("temp file");
+        writeln!(multi, "crc32:{crc_hex}  app.bin").expect("write");
+        writeln!(multi, "md5:{md5_hex}  app.bin").expect("write");
+        writeln!(multi, "sha256:{SHA256_EMPTY}  app.bin").expect("write");
+        writeln!(multi, "blake3:{SHA256_ABC}  app.bin").expect("write");
+        multi.flush().expect("flush");
+
+        let best = parse_best_digest_from_file(multi.path(), Some(Path::new("dir/app.bin")), None)
+            .expect("best algo");
+        assert_eq!(best.algorithm, HashAlgorithm::Blake3);
+        assert_eq!(best.hex, SHA256_ABC);
+
+        let mut conflict = NamedTempFile::new().expect("temp file");
+        writeln!(conflict, "sha256:{SHA256_EMPTY}  app.bin").expect("write");
+        writeln!(conflict, "sha256:{SHA256_ABC}  app.bin").expect("write");
+        conflict.flush().expect("flush");
+
+        let err = parse_best_digest_from_file(conflict.path(), Some(Path::new("app.bin")), None)
+            .expect_err("same algo conflict");
+        assert!(matches!(err, DigestError::AmbiguousHashFile));
     }
 }

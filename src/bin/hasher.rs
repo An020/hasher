@@ -17,15 +17,16 @@ use eframe::egui::{
 use hasher::algo::HashAlgorithm;
 use hasher::batch::{
     BatchTargetRef, SaveHashOutcome, bounded_parallel_workers, build_folder_hash_filename,
-    build_single_hash_filename, canonical_path_key, common_batch_directory,
-    format_batch_hash_manifest, format_single_hash_file_content, hash_file_dialog_extensions,
+    build_single_hash_filename, canonical_path_key, checksum_manifest_filename,
+    common_batch_directory, format_batch_hash_manifest, format_checksums_manifest,
+    format_single_checksum_txt, format_single_hash_file_content, hash_file_dialog_extensions,
     is_dedicated_checksum_extension, is_text_or_checksum_extension, natural_cmp,
-    plan_manifest_assignments, scan_folder_for_batch, should_warn_large_parallel_batch,
+    plan_manifest_assignments_best, scan_folder_for_batch, should_warn_large_parallel_batch,
     write_hash_file_with_fallback,
 };
 use hasher::digest::{
-    MAX_HASH_FILE_BYTES, ParsedDigest, parse_digest_entries_from_file,
-    parse_digest_entries_from_str, parse_digest_from_file, parse_digest_str,
+    MAX_HASH_FILE_BYTES, ParsedDigest, parse_best_digest_from_file, parse_digest_entries_from_file,
+    parse_digest_entries_from_str, parse_digest_str,
 };
 use hasher::verify::{VerifyReport, compute_only, verify_target};
 use rfd::FileDialog;
@@ -101,9 +102,21 @@ enum StartupMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleSaveMode {
+    CustomHashFile,
+    ChecksumTxt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchExportMode {
+    CustomHashFile,
+    ChecksumsTxt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobFinishAction {
     None,
-    SaveHash,
+    SaveHash(SingleSaveMode),
     CopyHash,
 }
 
@@ -220,7 +233,7 @@ struct BatchRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchRunPurpose {
     CheckAll,
-    SaveHashes,
+    SaveHashes(BatchExportMode),
 }
 
 enum PendingBatchConfirm {
@@ -244,6 +257,7 @@ struct BatchExportEntry {
 
 #[derive(Debug, Clone)]
 struct BatchSavePayload {
+    mode: BatchExportMode,
     entries: Vec<BatchExportEntry>,
     base_dir: Option<PathBuf>,
     uniform_algo: Option<HashAlgorithm>,
@@ -263,20 +277,42 @@ enum PendingBatchSave {
     },
 }
 
-#[derive(Default)]
 struct BatchState {
     folder_input: String,
     last_imported_folder: Option<PathBuf>,
     include_subfolders: bool,
+    auto_save_checksums: bool,
+    loaded_manifest_keys: HashSet<PathBuf>,
     rows: Vec<BatchRow>,
     next_row_id: u64,
     running: Option<BatchRun>,
-    export_after_finish: bool,
+    pending_export: Option<BatchExportMode>,
     pending_confirm: Option<PendingBatchConfirm>,
     pending_save: Option<PendingBatchSave>,
     save_notice: Option<SaveNotice>,
     info_message: Option<String>,
     error_message: Option<String>,
+}
+
+impl Default for BatchState {
+    fn default() -> Self {
+        Self {
+            folder_input: String::new(),
+            last_imported_folder: None,
+            include_subfolders: false,
+            auto_save_checksums: true,
+            loaded_manifest_keys: HashSet::new(),
+            rows: Vec::new(),
+            next_row_id: 0,
+            running: None,
+            pending_export: None,
+            pending_confirm: None,
+            pending_save: None,
+            save_notice: None,
+            info_message: None,
+            error_message: None,
+        }
+    }
 }
 
 struct HasherApp {
@@ -285,6 +321,8 @@ struct HasherApp {
     file_path: String,
     expected_input: String,
     algo_choice: AlgorithmChoice,
+    auto_save_checksum: bool,
+    loaded_hash_file: Option<PathBuf>,
     running: Option<RunningJob>,
     outcome: Option<AppOutcome>,
     pending_single_save: Option<PendingSingleSave>,
@@ -316,6 +354,8 @@ impl HasherApp {
             file_path: String::new(),
             expected_input: String::new(),
             algo_choice: AlgorithmChoice::Auto,
+            auto_save_checksum: true,
+            loaded_hash_file: None,
             running: None,
             outcome: None,
             pending_single_save: None,
@@ -495,6 +535,7 @@ impl HasherApp {
 
     fn set_target_file(&mut self, path: &Path) {
         self.file_path = path.to_string_lossy().into_owned();
+        self.loaded_hash_file = None;
         self.outcome = None;
         self.info_message = None;
         self.pending_single_save = None;
@@ -512,9 +553,10 @@ impl HasherApp {
         let target_opt = (!cleaned_target.is_empty()).then(|| Path::new(&cleaned_target));
         let override_algo = self.algo_choice.to_override();
 
-        match parse_digest_from_file(hash_file, target_opt, override_algo) {
+        match parse_best_digest_from_file(hash_file, target_opt, override_algo) {
             Ok(parsed) => {
                 self.expected_input = parsed.hex;
+                self.loaded_hash_file = Some(canonical_path_key(hash_file));
                 if parsed.explicit_algo && self.algo_choice == AlgorithmChoice::Auto {
                     self.algo_choice = AlgorithmChoice::Specific(parsed.algorithm);
                 }
@@ -542,6 +584,7 @@ impl HasherApp {
         match read_clipboard_digest_or_raw(self.algo_choice.to_override()) {
             Ok((text, explicit_algo)) => {
                 self.expected_input = text;
+                self.loaded_hash_file = None;
                 if let Some(algo) = explicit_algo
                     && self.algo_choice == AlgorithmChoice::Auto
                 {
@@ -704,7 +747,7 @@ impl HasherApp {
         self.algo_choice.compute_algorithm()
     }
 
-    fn request_save_single_hash(&mut self, ctx: &egui::Context) {
+    fn request_save_single_hash(&mut self, mode: SingleSaveMode, ctx: &egui::Context) {
         if self.running.is_some() {
             return;
         }
@@ -726,52 +769,92 @@ impl HasherApp {
         };
 
         if let Some(report) = fresh_report {
-            self.begin_single_save_from_report(&report);
+            self.begin_single_save_from_report(&report, mode, false);
         } else {
             self.launch_single_job(
                 target_path,
                 total_bytes,
                 JobMode::ComputeOnly(target_algo),
-                JobFinishAction::SaveHash,
+                JobFinishAction::SaveHash(mode),
                 ctx,
             );
         }
     }
 
-    fn begin_single_save_from_report(&mut self, report: &VerifyReport) {
+    fn begin_single_save_from_report(
+        &mut self,
+        report: &VerifyReport,
+        mode: SingleSaveMode,
+        is_auto: bool,
+    ) {
         let target_file = PathBuf::from(&report.file);
         let parent = target_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let algo_opt = HashAlgorithm::from_alias(&report.algorithm);
-        let primary_path = parent.join(build_single_hash_filename(&target_file, algo_opt));
-        let fallback_txt_path = parent.join(build_single_hash_filename(&target_file, None));
+
+        if is_auto && report.expected.is_some() && !report.identical {
+            return;
+        }
+
         let basename = target_file.file_name().map_or_else(
             || "file".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let content = algo_opt.map_or_else(
-            || format!("{}  {basename}\n", report.actual.trim()),
-            |algo| format_single_hash_file_content(&target_file, algo, &report.actual),
-        );
-        let forced_fallback_reason = algo_opt.is_none().then(|| {
-            format!(
-                "Unrecognized algorithm '{}'; saved .txt fallback.",
-                report.algorithm
-            )
-        });
-        let primary_ext = algo_opt.as_ref().map(HashAlgorithm::cli_name);
 
-        let payload = SingleSavePayload {
-            primary_path,
-            fallback_txt_path,
-            content,
-            forced_fallback_reason,
-            primary_ext,
+        let payload = match mode {
+            SingleSaveMode::CustomHashFile => {
+                let primary_path = parent.join(build_single_hash_filename(&target_file, algo_opt));
+                let fallback_txt_path = parent.join(build_single_hash_filename(&target_file, None));
+                let content = algo_opt.map_or_else(
+                    || format!("{}  {basename}\n", report.actual.trim()),
+                    |algo| format_single_hash_file_content(&target_file, algo, &report.actual),
+                );
+                let forced_fallback_reason = algo_opt.is_none().then(|| {
+                    format!(
+                        "Unrecognized algorithm '{}'; saved .txt fallback.",
+                        report.algorithm
+                    )
+                });
+                let primary_ext = algo_opt.as_ref().map(HashAlgorithm::cli_name);
+                SingleSavePayload {
+                    primary_path,
+                    fallback_txt_path,
+                    content,
+                    forced_fallback_reason,
+                    primary_ext,
+                }
+            }
+            SingleSaveMode::ChecksumTxt => {
+                let checksum_path = parent.join("checksum.txt");
+                if is_auto
+                    && self
+                        .loaded_hash_file
+                        .as_ref()
+                        .is_some_and(|loaded| *loaded == canonical_path_key(&checksum_path))
+                {
+                    self.info_message = Some(
+                        "Skipped auto-save checksum.txt (loaded as verification source)."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                let content = algo_opt.map_or_else(
+                    || format!("{}  {basename}\n", report.actual.trim()),
+                    |algo| format_single_checksum_txt(&target_file, algo, &report.actual),
+                );
+                SingleSavePayload {
+                    primary_path: checksum_path.clone(),
+                    fallback_txt_path: checksum_path,
+                    content,
+                    forced_fallback_reason: None,
+                    primary_ext: None,
+                }
+            }
         };
 
-        if report.expected.is_some() && !report.identical {
+        if !is_auto && report.expected.is_some() && !report.identical {
             self.pending_single_save = Some(PendingSingleSave::MismatchConfirm(payload));
         } else {
             self.confirm_or_write_single_save(payload);
@@ -827,9 +910,28 @@ impl HasherApp {
                 self.running = None;
                 self.outcome = Some(AppOutcome::Report(report.clone()));
                 match finish_action {
-                    JobFinishAction::None => {}
-                    JobFinishAction::SaveHash => self.begin_single_save_from_report(&report),
-                    JobFinishAction::CopyHash => self.copy_to_clipboard(&report.actual),
+                    JobFinishAction::None => {
+                        if self.auto_save_checksum {
+                            self.begin_single_save_from_report(
+                                &report,
+                                SingleSaveMode::ChecksumTxt,
+                                true,
+                            );
+                        }
+                    }
+                    JobFinishAction::SaveHash(mode) => {
+                        self.begin_single_save_from_report(&report, mode, false);
+                    }
+                    JobFinishAction::CopyHash => {
+                        self.copy_to_clipboard(&report.actual);
+                        if self.auto_save_checksum {
+                            self.begin_single_save_from_report(
+                                &report,
+                                SingleSaveMode::ChecksumTxt,
+                                true,
+                            );
+                        }
+                    }
                 }
             }
             Ok(Err(err_msg)) => {
@@ -998,7 +1100,8 @@ impl HasherApp {
     fn import_batch_folder(&mut self, dir: &Path) {
         self.batch.pending_confirm = None;
         self.batch.pending_save = None;
-        self.batch.export_after_finish = false;
+        self.batch.pending_export = None;
+        self.batch.loaded_manifest_keys.clear();
         self.batch.error_message = None;
         self.batch.folder_input = dir.display().to_string();
 
@@ -1018,6 +1121,9 @@ impl HasherApp {
                 if scan.checksum_files.len() == 1 {
                     let cs_path = &scan.checksum_files[0];
                     if let Ok(entries) = parse_digest_entries_from_file(cs_path, None) {
+                        self.batch
+                            .loaded_manifest_keys
+                            .insert(canonical_path_key(cs_path));
                         let label = cs_path.file_name().map_or_else(
                             || cs_path.display().to_string(),
                             |n| n.to_string_lossy().into_owned(),
@@ -1045,7 +1151,7 @@ impl HasherApp {
     fn import_batch_selection(&mut self, paths: &[PathBuf]) {
         self.batch.pending_confirm = None;
         self.batch.pending_save = None;
-        self.batch.export_after_finish = false;
+        self.batch.pending_export = None;
         self.batch.error_message = None;
 
         let mut dirs = Vec::new();
@@ -1129,7 +1235,7 @@ impl HasherApp {
                     relative_label: &row.relative_label,
                 })
                 .collect();
-            plan_manifest_assignments(&targets, entries)
+            plan_manifest_assignments_best(&targets, entries)
         };
 
         for (idx, parsed) in &plan.assignments {
@@ -1158,6 +1264,13 @@ impl HasherApp {
             plan.matched_by_path,
             plan.matched_positionally
         );
+        if plan.conflicted_rows > 0 {
+            let _ = write!(
+                summary,
+                " {} row(s) skipped due to conflicting digests for the same algorithm.",
+                plan.conflicted_rows
+            );
+        }
         if plan.unmatched_entries > 0 {
             let _ = write!(
                 summary,
@@ -1181,6 +1294,9 @@ impl HasherApp {
         );
         match parse_digest_entries_from_file(path, None) {
             Ok(entries) => {
+                self.batch
+                    .loaded_manifest_keys
+                    .insert(canonical_path_key(path));
                 self.apply_batch_entries(&entries, &label);
             }
             Err(err) => {
@@ -1264,7 +1380,7 @@ impl HasherApp {
         }
         self.batch.pending_confirm = None;
         self.batch.pending_save = None;
-        self.batch.export_after_finish = false;
+        self.batch.pending_export = None;
         self.batch.error_message = None;
 
         let Some(row) = self.batch.rows.iter_mut().find(|r| r.id == row_id) else {
@@ -1314,7 +1430,7 @@ impl HasherApp {
         self.batch.error_message = None;
         self.batch.pending_confirm = None;
         self.batch.pending_save = None;
-        self.batch.export_after_finish = false;
+        self.batch.pending_export = None;
 
         let filled_count = self
             .batch
@@ -1369,7 +1485,7 @@ impl HasherApp {
     fn execute_check_all(&mut self, max_workers: usize, ctx: &egui::Context) {
         self.batch.pending_confirm = None;
         self.batch.pending_save = None;
-        self.batch.export_after_finish = false;
+        self.batch.pending_export = None;
         self.batch.error_message = None;
         let mut tasks = Vec::new();
 
@@ -1413,7 +1529,7 @@ impl HasherApp {
         }
         self.batch.pending_confirm = None;
         self.batch.pending_save = None;
-        self.batch.export_after_finish = false;
+        self.batch.pending_export = None;
         self.batch.error_message = None;
 
         let mut tasks = Vec::new();
@@ -1434,7 +1550,7 @@ impl HasherApp {
         self.launch_batch_tasks(tasks, workers, ctx);
     }
 
-    fn request_save_batch_hashes(&mut self, ctx: &egui::Context) {
+    fn request_save_batch(&mut self, mode: BatchExportMode, ctx: &egui::Context) {
         if self.batch.running.is_some() || self.batch.rows.is_empty() {
             return;
         }
@@ -1457,7 +1573,7 @@ impl HasherApp {
             });
 
         if runnable_count == 0 {
-            self.begin_batch_save_from_rows();
+            self.begin_batch_save_from_rows(mode, false);
             return;
         }
 
@@ -1465,16 +1581,21 @@ impl HasherApp {
             self.batch.pending_confirm = Some(PendingBatchConfirm::LargeParallelBatch {
                 file_count: runnable_count,
                 total_bytes,
-                purpose: BatchRunPurpose::SaveHashes,
+                purpose: BatchRunPurpose::SaveHashes(mode),
             });
             return;
         }
 
         let workers = bounded_parallel_workers(total_bytes);
-        self.execute_batch_compute_for_save(workers, ctx);
+        self.execute_batch_compute_for_save(mode, workers, ctx);
     }
 
-    fn execute_batch_compute_for_save(&mut self, max_workers: usize, ctx: &egui::Context) {
+    fn execute_batch_compute_for_save(
+        &mut self,
+        mode: BatchExportMode,
+        max_workers: usize,
+        ctx: &egui::Context,
+    ) {
         self.batch.pending_confirm = None;
         self.batch.pending_save = None;
         self.batch.error_message = None;
@@ -1507,16 +1628,16 @@ impl HasherApp {
         }
 
         if tasks.is_empty() {
-            self.batch.export_after_finish = false;
-            self.begin_batch_save_from_rows();
+            self.batch.pending_export = None;
+            self.begin_batch_save_from_rows(mode, false);
             return;
         }
 
-        self.batch.export_after_finish = true;
+        self.batch.pending_export = Some(mode);
         self.launch_batch_tasks(tasks, max_workers, ctx);
     }
 
-    fn begin_batch_save_from_rows(&mut self) {
+    fn begin_batch_save_from_rows(&mut self, mode: BatchExportMode, is_auto: bool) {
         let mut entries = Vec::new();
         let mut mismatch_count = 0usize;
         let mut incomplete_count = 0usize;
@@ -1542,36 +1663,70 @@ impl HasherApp {
         }
 
         if entries.is_empty() {
-            self.batch.error_message =
-                Some("No completed file hashes are available to save.".to_owned());
+            if !is_auto {
+                self.batch.error_message =
+                    Some("No completed file hashes are available to save.".to_owned());
+            }
             return;
         }
 
-        let first_algo = entries[0].algo;
-        let all_same_algo = entries.iter().all(|entry| entry.algo == first_algo);
-        let (uniform_algo, forced_fallback_reason) = if all_same_algo {
-            (Some(first_algo), None)
-        } else {
-            (
-                None,
-                Some(
-                    "Mixed algorithms detected across exported rows; saved as .txt manifest. Please check the saved file."
-                        .to_owned(),
-                ),
-            )
+        if is_auto && (mismatch_count > 0 || incomplete_count > 0) {
+            return;
+        }
+
+        let (uniform_algo, forced_fallback_reason) = match mode {
+            BatchExportMode::CustomHashFile => {
+                let first_algo = entries[0].algo;
+                if entries.iter().all(|entry| entry.algo == first_algo) {
+                    (Some(first_algo), None)
+                } else {
+                    (
+                        None,
+                        Some(
+                            "Mixed algorithms detected across exported rows; saved as .txt manifest. Please check the saved file."
+                                .to_owned(),
+                        ),
+                    )
+                }
+            }
+            BatchExportMode::ChecksumsTxt => (None, None),
         };
 
         let row_paths: Vec<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
         let base_dir =
             common_batch_directory(self.batch.last_imported_folder.as_deref(), &row_paths);
+
+        if is_auto && mode == BatchExportMode::ChecksumsTxt {
+            let Some(ref dir) = base_dir else {
+                self.batch.info_message = Some(
+                    "Skipped auto-save checksums.txt: files span multiple folders; click Generate checksums.txt to choose location."
+                        .to_owned(),
+                );
+                return;
+            };
+            let target_name = checksum_manifest_filename(entries.len());
+            let target_path = dir.join(target_name);
+            if self
+                .batch
+                .loaded_manifest_keys
+                .contains(&canonical_path_key(&target_path))
+            {
+                self.batch.info_message = Some(format!(
+                    "Skipped auto-save {target_name} (loaded as verification source)."
+                ));
+                return;
+            }
+        }
+
         let payload = BatchSavePayload {
+            mode,
             entries,
             base_dir,
             uniform_algo,
             forced_fallback_reason,
         };
 
-        if mismatch_count > 0 || incomplete_count > 0 {
+        if !is_auto && (mismatch_count > 0 || incomplete_count > 0) {
             self.batch.pending_save = Some(PendingBatchSave::QualityWarning {
                 payload,
                 mismatch_count,
@@ -1588,8 +1743,16 @@ impl HasherApp {
             return;
         };
 
-        let primary_path = dir.join(build_folder_hash_filename(dir, payload.uniform_algo));
-        let fallback_txt_path = dir.join(build_folder_hash_filename(dir, None));
+        let (primary_path, fallback_txt_path) = match payload.mode {
+            BatchExportMode::CustomHashFile => (
+                dir.join(build_folder_hash_filename(dir, payload.uniform_algo)),
+                dir.join(build_folder_hash_filename(dir, None)),
+            ),
+            BatchExportMode::ChecksumsTxt => {
+                let p = dir.join(checksum_manifest_filename(payload.entries.len()));
+                (p.clone(), p)
+            }
+        };
         let effective = if payload.forced_fallback_reason.is_some() {
             &fallback_txt_path
         } else {
@@ -1620,7 +1783,10 @@ impl HasherApp {
             .iter()
             .map(|entry| (entry.path.as_path(), entry.algo, entry.hex.as_str()))
             .collect();
-        let content = format_batch_hash_manifest(base_dir, &items);
+        let content = match payload.mode {
+            BatchExportMode::CustomHashFile => format_batch_hash_manifest(base_dir, &items),
+            BatchExportMode::ChecksumsTxt => format_checksums_manifest(Some(base_dir), &items),
+        };
         let outcome = write_hash_file_with_fallback(
             primary_path,
             fallback_txt_path,
@@ -1631,7 +1797,12 @@ impl HasherApp {
             || "batchhash.txt".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let primary_ext = payload.uniform_algo.as_ref().map(HashAlgorithm::cli_name);
+        let primary_ext = match payload.mode {
+            BatchExportMode::CustomHashFile => {
+                payload.uniform_algo.as_ref().map(HashAlgorithm::cli_name)
+            }
+            BatchExportMode::ChecksumsTxt => None,
+        };
         if !matches!(outcome, SaveHashOutcome::Failed { .. }) {
             self.batch.error_message = None;
         }
@@ -1649,12 +1820,22 @@ impl HasherApp {
             .base_dir
             .as_deref()
             .unwrap_or_else(|| Path::new("batch"));
-        let suggested_name = build_folder_hash_filename(seed_dir, payload.uniform_algo);
-        let primary_ext = payload
-            .forced_fallback_reason
-            .is_none()
-            .then(|| payload.uniform_algo.as_ref().map(HashAlgorithm::cli_name))
-            .flatten();
+        let suggested_name = match payload.mode {
+            BatchExportMode::CustomHashFile => {
+                build_folder_hash_filename(seed_dir, payload.uniform_algo)
+            }
+            BatchExportMode::ChecksumsTxt => {
+                checksum_manifest_filename(payload.entries.len()).to_owned()
+            }
+        };
+        let primary_ext = match payload.mode {
+            BatchExportMode::CustomHashFile => payload
+                .forced_fallback_reason
+                .is_none()
+                .then(|| payload.uniform_algo.as_ref().map(HashAlgorithm::cli_name))
+                .flatten(),
+            BatchExportMode::ChecksumsTxt => None,
+        };
 
         let Some(chosen) =
             save_dialog_pick_path(payload.base_dir.as_deref(), &suggested_name, primary_ext)
@@ -1672,7 +1853,15 @@ impl HasherApp {
             .iter()
             .map(|entry| (entry.path.as_path(), entry.algo, entry.hex.as_str()))
             .collect();
-        let content = format_batch_hash_manifest(&effective_dir, &items);
+        let content = match payload.mode {
+            BatchExportMode::CustomHashFile => format_batch_hash_manifest(&effective_dir, &items),
+            BatchExportMode::ChecksumsTxt => {
+                let row_paths: Vec<&Path> =
+                    payload.entries.iter().map(|e| e.path.as_path()).collect();
+                let shared_base = common_batch_directory(Some(&effective_dir), &row_paths);
+                format_checksums_manifest(shared_base.as_deref(), &items)
+            }
+        };
         let notice = match std::fs::write(&chosen, &content) {
             Ok(()) => {
                 self.batch.error_message = None;
@@ -1782,8 +1971,7 @@ impl HasherApp {
         }
 
         if finished {
-            let should_export = self.batch.export_after_finish && !was_cancelled;
-            self.batch.export_after_finish = false;
+            let pending_export = self.batch.pending_export.take();
             self.batch.running = None;
             for row in &mut self.batch.rows {
                 if matches!(
@@ -1797,8 +1985,12 @@ impl HasherApp {
                     };
                 }
             }
-            if should_export {
-                self.begin_batch_save_from_rows();
+            if !was_cancelled {
+                if let Some(mode) = pending_export {
+                    self.begin_batch_save_from_rows(mode, false);
+                } else if self.batch.auto_save_checksums {
+                    self.begin_batch_save_from_rows(BatchExportMode::ChecksumsTxt, true);
+                }
             }
         } else if self.batch.running.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1845,6 +2037,7 @@ impl HasherApp {
                 }
                 self.outcome = None;
                 self.info_message = None;
+                self.loaded_hash_file = None;
                 self.pending_single_save = None;
                 self.refresh_target_size();
             }
@@ -1886,6 +2079,7 @@ impl HasherApp {
         if response.changed() {
             self.outcome = None;
             self.info_message = None;
+            self.loaded_hash_file = None;
             self.pending_single_save = None;
         }
         if response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
@@ -1912,6 +2106,7 @@ impl HasherApp {
                 self.expected_input.clear();
                 self.outcome = None;
                 self.info_message = None;
+                self.loaded_hash_file = None;
                 self.pending_single_save = None;
             }
 
@@ -1991,10 +2186,15 @@ impl HasherApp {
 
         let save_button = egui::Button::new(RichText::new("Save Hash").size(14.5).strong())
             .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(120.0, 34.0));
+            .min_size(Vec2::new(112.0, 34.0));
+
+        let checksum_button =
+            egui::Button::new(RichText::new("Generate checksum.txt").size(14.0).strong())
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(172.0, 34.0));
 
         let has_target = !self.clean_file_path().is_empty();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!running, primary_button).clicked() {
                 self.start_verification(ctx);
             }
@@ -2002,8 +2202,17 @@ impl HasherApp {
                 .add_enabled(!running && has_target, save_button)
                 .clicked()
             {
-                self.request_save_single_hash(ctx);
+                self.request_save_single_hash(SingleSaveMode::CustomHashFile, ctx);
             }
+            if ui
+                .add_enabled(!running && has_target, checksum_button)
+                .clicked()
+            {
+                self.request_save_single_hash(SingleSaveMode::ChecksumTxt, ctx);
+            }
+            ui.add_enabled_ui(!running, |ui| {
+                ui.checkbox(&mut self.auto_save_checksum, "Auto-save checksum.txt");
+            });
         });
     }
 
@@ -2307,7 +2516,8 @@ impl HasherApp {
             {
                 self.batch.rows.clear();
                 self.batch.last_imported_folder = None;
-                self.batch.export_after_finish = false;
+                self.batch.loaded_manifest_keys.clear();
+                self.batch.pending_export = None;
                 self.batch.pending_confirm = None;
                 self.batch.pending_save = None;
                 self.batch.error_message = None;
@@ -2378,8 +2588,8 @@ impl HasherApp {
                                 next_confirm = None;
                                 match purpose {
                                     BatchRunPurpose::CheckAll => self.execute_check_all(1, ctx),
-                                    BatchRunPurpose::SaveHashes => {
-                                        self.execute_batch_compute_for_save(1, ctx);
+                                    BatchRunPurpose::SaveHashes(mode) => {
+                                        self.execute_batch_compute_for_save(mode, 1, ctx);
                                     }
                                 }
                             }
@@ -2390,8 +2600,8 @@ impl HasherApp {
                                 next_confirm = None;
                                 match purpose {
                                     BatchRunPurpose::CheckAll => self.execute_check_all(cap, ctx),
-                                    BatchRunPurpose::SaveHashes => {
-                                        self.execute_batch_compute_for_save(cap, ctx);
+                                    BatchRunPurpose::SaveHashes(mode) => {
+                                        self.execute_batch_compute_for_save(mode, cap, ctx);
                                     }
                                 }
                             }
@@ -2556,6 +2766,7 @@ impl HasherApp {
     }
 
     fn render_batch_footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, batch_running: bool) {
+        let checksum_name = checksum_manifest_filename(self.batch.rows.len());
         Frame::new()
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
@@ -2572,7 +2783,7 @@ impl HasherApp {
                             .add_enabled(!batch_running && !self.batch.rows.is_empty(), save_btn)
                             .clicked()
                         {
-                            self.request_save_batch_hashes(ctx);
+                            self.request_save_batch(BatchExportMode::CustomHashFile, ctx);
                         }
 
                         let check_btn = egui::Button::new(
@@ -2602,9 +2813,36 @@ impl HasherApp {
                             let cancel_btn =
                                 egui::Button::new(label).min_size(Vec2::new(92.0, 32.0));
                             if ui.add_enabled(!cancelling, cancel_btn).clicked() {
-                                self.batch.export_after_finish = false;
+                                self.batch.pending_export = None;
                                 run.cancel_flag.store(true, Ordering::Relaxed);
                             }
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!batch_running, |ui| {
+                        ui.checkbox(
+                            &mut self.batch.auto_save_checksums,
+                            format!("Auto-save {checksum_name}"),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let gen_btn = egui::Button::new(
+                            RichText::new(format!("Generate {checksum_name}"))
+                                .size(13.5)
+                                .strong(),
+                        )
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(172.0, 28.0));
+
+                        if ui
+                            .add_enabled(!batch_running && !self.batch.rows.is_empty(), gen_btn)
+                            .clicked()
+                        {
+                            self.request_save_batch(BatchExportMode::ChecksumsTxt, ctx);
                         }
                     });
                 });
@@ -3769,9 +4007,10 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveTab, AlgorithmChoice, AppOutcome, BatchRow, BatchRowState, BatchRunPurpose,
-        HasherApp, JobFinishAction, PendingBatchConfirm, PendingBatchSave, PendingSingleSave,
-        SaveNotice, StartupMode, format_bytes, progress_fraction, strip_surrounding_quotes,
+        ActiveTab, AlgorithmChoice, AppOutcome, BatchExportMode, BatchRow, BatchRowState,
+        BatchRunPurpose, HasherApp, JobFinishAction, PendingBatchConfirm, PendingBatchSave,
+        PendingSingleSave, SaveNotice, SingleSaveMode, StartupMode, format_bytes,
+        progress_fraction, strip_surrounding_quotes,
     };
     use hasher::algo::{HashAlgorithm, hash_bytes};
     use hasher::batch::{
@@ -3967,7 +4206,7 @@ mod tests {
             throughput_mbps: 1.0,
         }));
 
-        app.request_save_single_hash(&ctx);
+        app.request_save_single_hash(SingleSaveMode::CustomHashFile, &ctx);
         let expected_primary = dir.path().join("samplemp4hash.sha256");
         assert!(matches!(
             app.single_save_notice,
@@ -3978,7 +4217,7 @@ mod tests {
             format!("{sha256}  sample.mp4\n")
         );
 
-        app.request_save_single_hash(&ctx);
+        app.request_save_single_hash(SingleSaveMode::CustomHashFile, &ctx);
         assert!(matches!(
             app.pending_single_save,
             Some(PendingSingleSave::OverwriteConfirm(_))
@@ -3996,7 +4235,7 @@ mod tests {
             elapsed_ms: 1,
             throughput_mbps: 1.0,
         }));
-        app.request_save_single_hash(&ctx);
+        app.request_save_single_hash(SingleSaveMode::CustomHashFile, &ctx);
         assert!(matches!(
             app.pending_single_save,
             Some(PendingSingleSave::MismatchConfirm(_))
@@ -4020,7 +4259,7 @@ mod tests {
             elapsed_ms: 1,
             throughput_mbps: 1.0,
         }));
-        app.request_save_single_hash(&ctx);
+        app.request_save_single_hash(SingleSaveMode::CustomHashFile, &ctx);
         let fallback_txt = dir.path().join("lockedbinhash.txt");
         assert!(matches!(
             app.single_save_notice,
@@ -4086,7 +4325,7 @@ mod tests {
         app.batch.rows[1].state =
             finished_report_state(&f2, HashAlgorithm::Sha256, None, h2_sha.clone(), true);
 
-        app.begin_batch_save_from_rows();
+        app.begin_batch_save_from_rows(BatchExportMode::CustomHashFile, false);
         let manifest_sha = release_dir.join("release_dirhash.sha256");
         assert!(matches!(
             app.batch.save_notice,
@@ -4103,7 +4342,7 @@ mod tests {
         assert_eq!(reloaded.batch.rows[0].expected_input, h1_sha);
         assert_eq!(reloaded.batch.rows[1].expected_input, h2_sha);
 
-        app.begin_batch_save_from_rows();
+        app.begin_batch_save_from_rows(BatchExportMode::CustomHashFile, false);
         assert!(matches!(
             app.batch.pending_save,
             Some(PendingBatchSave::OverwriteConfirm { .. })
@@ -4130,7 +4369,7 @@ mod tests {
         app.batch.rows[1].state =
             finished_report_state(&f2, HashAlgorithm::Md5, None, h2_md5.clone(), true);
 
-        app.begin_batch_save_from_rows();
+        app.begin_batch_save_from_rows(BatchExportMode::CustomHashFile, false);
         let manifest_txt = release_dir.join("release_dirhash.txt");
         assert!(matches!(
             app.batch.save_notice,
@@ -4148,7 +4387,7 @@ mod tests {
             h1_sha,
             false,
         );
-        app.begin_batch_save_from_rows();
+        app.begin_batch_save_from_rows(BatchExportMode::CustomHashFile, false);
         assert!(matches!(
             app.batch.pending_save,
             Some(PendingBatchSave::QualityWarning {
@@ -4174,12 +4413,12 @@ mod tests {
                 state: BatchRowState::Idle,
             });
         }
-        large_app.request_save_batch_hashes(&ctx);
+        large_app.request_save_batch(BatchExportMode::CustomHashFile, &ctx);
         assert!(matches!(
             large_app.batch.pending_confirm,
             Some(PendingBatchConfirm::LargeParallelBatch {
                 file_count: 5,
-                purpose: BatchRunPurpose::SaveHashes,
+                purpose: BatchRunPurpose::SaveHashes(BatchExportMode::CustomHashFile),
                 ..
             })
         ));
@@ -4417,5 +4656,178 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn gui_checksum_txt_single_auto_save_overwrite_source_skip_and_best_algo() {
+        let dir = TempDir::new().expect("tempdir");
+        let sample = dir.path().join("payload.bin");
+        std::fs::write(&sample, b"hello").expect("write");
+        let sha256 = hash_bytes(b"hello", HashAlgorithm::Sha256);
+        let b3 = hash_bytes(b"hello", HashAlgorithm::Blake3);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. Auto-save defaults ON and writes checksum.txt after Compute Only.
+        let mut app = HasherApp::from_args([sample.display().to_string()]);
+        assert!(app.auto_save_checksum);
+        app.start_verification(&ctx);
+        for _ in 0..100 {
+            app.poll_worker(&ctx);
+            if app.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let checksum_path = dir.path().join("checksum.txt");
+        assert!(checksum_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&checksum_path).expect("read"),
+            format!("sha256:{sha256}  payload.bin\n")
+        );
+
+        // 2. Re-running auto-save when checksum.txt already exists prompts OverwriteConfirm.
+        app.start_verification(&ctx);
+        for _ in 0..100 {
+            app.poll_worker(&ctx);
+            if app.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(
+            app.pending_single_save,
+            Some(PendingSingleSave::OverwriteConfirm(ref p)) if p.primary_path == checksum_path
+        ));
+
+        // 3. Loading checksum.txt picks strongest algo (BLAKE3) and skips auto-save overwrite.
+        std::fs::write(
+            &checksum_path,
+            format!("sha256:{sha256}  payload.bin\nblake3:{b3}  payload.bin\n"),
+        )
+        .expect("write multi");
+        let mut verify_app = HasherApp::from_args([sample.display().to_string()]);
+        verify_app.load_expected_from_file(&checksum_path);
+        assert_eq!(
+            verify_app.algo_choice,
+            AlgorithmChoice::Specific(HashAlgorithm::Blake3)
+        );
+        verify_app.start_verification(&ctx);
+        for _ in 0..100 {
+            verify_app.poll_worker(&ctx);
+            if verify_app.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(verify_app.pending_single_save.is_none());
+        assert!(
+            verify_app
+                .info_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Skipped auto-save checksum.txt"))
+        );
+
+        // 4. Mismatch never auto-saves.
+        let mut mismatch_app = HasherApp::from_args([sample.display().to_string()]);
+        mismatch_app.expected_input = "0".repeat(64);
+        std::fs::remove_file(&checksum_path).expect("remove");
+        mismatch_app.start_verification(&ctx);
+        for _ in 0..100 {
+            mismatch_app.poll_worker(&ctx);
+            if mismatch_app.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!checksum_path.exists());
+    }
+
+    #[test]
+    fn gui_checksums_txt_batch_auto_save_unrelated_folders_and_source_skip() {
+        let parent = TempDir::new().expect("tempdir");
+        let folder = parent.path().join("bundle");
+        let sub = folder.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        let f1 = folder.join("a.bin");
+        let f2 = sub.join("b.bin");
+        std::fs::write(&f1, b"alpha").expect("write");
+        std::fs::write(&f2, b"beta").expect("write");
+        let h1 = hash_bytes(b"alpha", HashAlgorithm::Sha256);
+        let h2 = hash_bytes(b"beta", HashAlgorithm::Sha256);
+        let ctx = eframe::egui::Context::default();
+
+        // 1. Auto-save defaults ON and writes checksums.txt with SHA-256 and ./relative paths.
+        let mut app = HasherApp::from_args(std::iter::empty::<String>());
+        assert!(app.batch.auto_save_checksums);
+        app.active_tab = ActiveTab::BatchCheck;
+        app.batch.include_subfolders = true;
+        app.import_batch_folder(&folder);
+        app.start_batch_compute_only(&ctx);
+        for _ in 0..100 {
+            app.poll_batch_worker(&ctx);
+            if app.batch.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let checksums_path = folder.join("checksums.txt");
+        assert!(checksums_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&checksums_path).expect("read"),
+            format!("sha256:{h1} ./a.bin\nsha256:{h2} ./sub/b.bin\n")
+        );
+
+        // 2. Re-importing folder auto-loads checksums.txt and skips auto-save overwrite after verify.
+        let mut verify_app = HasherApp::from_args(std::iter::empty::<String>());
+        verify_app.active_tab = ActiveTab::BatchCheck;
+        verify_app.batch.include_subfolders = true;
+        verify_app.import_batch_folder(&folder);
+        verify_app.request_check_all(&ctx);
+        for _ in 0..100 {
+            verify_app.poll_batch_worker(&ctx);
+            if verify_app.batch.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(verify_app.batch.pending_save.is_none());
+        assert!(
+            verify_app
+                .batch
+                .info_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Skipped auto-save checksums.txt"))
+        );
+
+        // 3. Unrelated folders skip auto-save with notice instead of opening Save As dialog.
+        let dir_x = parent.path().join("x");
+        let dir_y = parent.path().join("y");
+        std::fs::create_dir_all(&dir_x).expect("mkdir");
+        std::fs::create_dir_all(&dir_y).expect("mkdir");
+        let fx = dir_x.join("x.bin");
+        let fy = dir_y.join("y.bin");
+        std::fs::write(&fx, b"x").expect("write");
+        std::fs::write(&fy, b"y").expect("write");
+
+        let mut split_app = HasherApp::from_args([
+            "--get-hash".to_owned(),
+            fx.display().to_string(),
+            fy.display().to_string(),
+        ]);
+        split_app.apply_startup_mode(&ctx);
+        for _ in 0..100 {
+            split_app.poll_batch_worker(&ctx);
+            if split_app.batch.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            split_app
+                .batch
+                .info_message
+                .as_deref()
+                .is_some_and(|m| m.contains("files span multiple folders"))
+        );
     }
 }

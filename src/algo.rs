@@ -138,6 +138,21 @@ impl HashAlgorithm {
         }
     }
 
+    /// Returns algorithm selection priority when multiple algorithms are present for one file
+    /// (`BLAKE3 > SHA-512 > SHA-384 > SHA-256 > SHA-1 > MD5 > CRC32`).
+    #[must_use]
+    pub const fn preference_rank(self) -> u8 {
+        match self {
+            Self::Blake3 => 7,
+            Self::Sha512 => 6,
+            Self::Sha384 => 5,
+            Self::Sha256 => 4,
+            Self::Sha1 => 3,
+            Self::Md5 => 2,
+            Self::Crc32 => 1,
+        }
+    }
+
     /// Parses an algorithm name or alias dynamically by comparing normalized ASCII
     /// (case-insensitive, stripping `-` and `_`) against [`Self::as_str`] and [`Self::cli_name`].
     #[must_use]
