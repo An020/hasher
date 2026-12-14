@@ -27,7 +27,6 @@ To remove binaries, Start Menu shortcut, `PATH` entry, and Explorer context menu
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1
 ```
-## Install on Linux-------------------------------------------------------------------------------
 # Installing Hasher on Linux
 
 This guide covers building, installing, configuring file-manager context menus, and uninstalling Hasher (`hasher` GUI and `hashcheck` CLI) on Linux.
