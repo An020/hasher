@@ -1,4 +1,4 @@
-# Hasher
+# Hasher -- Now with Linux support!
 
 Fast file hash verifier and digest calculator for Windows, written in Rust with both a terminal CLI (`hashcheck`), a native desktop GUI (`hasher`), and Windows Explorer context-menu integration.
 
