@@ -92,6 +92,21 @@ impl AlgorithmChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StartupMode {
+    #[default]
+    Normal,
+    Verify,
+    GetHash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobFinishAction {
+    None,
+    SaveHash,
+    CopyHash,
+}
+
 enum JobMode {
     Verify(ParsedDigest),
     ComputeOnly(HashAlgorithm),
@@ -103,7 +118,7 @@ struct RunningJob {
     cancel_flag: Arc<AtomicBool>,
     started_at: Instant,
     receiver: Receiver<Result<VerifyReport, String>>,
-    save_after_finish: bool,
+    finish_action: JobFinishAction,
 }
 
 enum AppOutcome {
@@ -266,6 +281,7 @@ struct BatchState {
 
 struct HasherApp {
     active_tab: ActiveTab,
+    startup_mode: StartupMode,
     file_path: String,
     expected_input: String,
     algo_choice: AlgorithmChoice,
@@ -284,21 +300,19 @@ impl HasherApp {
         cc.egui_ctx.style_mut(|style| {
             style.spacing.item_spacing = Vec2::new(8.0, 8.0);
         });
-        Self::from_args(std::env::args().skip(1))
+        let mut app = Self::from_args(std::env::args().skip(1));
+        app.apply_startup_mode(&cc.egui_ctx);
+        app
     }
 
     fn from_args<I>(args: I) -> Self
     where
         I: IntoIterator<Item = String>,
     {
-        let raw_args: Vec<String> = args
-            .into_iter()
-            .map(|arg| strip_surrounding_quotes(&arg))
-            .filter(|arg| !arg.is_empty())
-            .collect();
-
+        let parsed = parse_startup_args(args);
         let mut app = Self {
             active_tab: ActiveTab::SingleFile,
+            startup_mode: parsed.mode,
             file_path: String::new(),
             expected_input: String::new(),
             algo_choice: AlgorithmChoice::Auto,
@@ -312,19 +326,31 @@ impl HasherApp {
             batch: BatchState::default(),
         };
 
-        let paths: Vec<PathBuf> = raw_args.iter().map(PathBuf::from).collect();
+        let paths: Vec<PathBuf> = parsed.positional_args.iter().map(PathBuf::from).collect();
         let has_dir = paths.iter().any(|p| p.is_dir());
         let non_checksum_count = paths
             .iter()
             .filter(|p| p.is_file() && !is_text_or_checksum_extension(p))
             .count();
-        if has_dir || non_checksum_count >= 2 || raw_args.len() > 2 {
+        if has_dir || non_checksum_count >= 2 || parsed.positional_args.len() > 2 {
             app.active_tab = ActiveTab::BatchCheck;
             app.import_batch_selection(&paths);
+            if let Some(choice) = parsed.algo {
+                for row in &mut app.batch.rows {
+                    if row.algo_choice == AlgorithmChoice::Auto
+                        || parsed.mode == StartupMode::GetHash
+                    {
+                        row.algo_choice = choice;
+                    }
+                }
+            }
+            if let Some(err) = parsed.algo_error {
+                app.batch.error_message = Some(err);
+            }
             return app;
         }
 
-        let mut iter = raw_args.into_iter().take(2);
+        let mut iter = parsed.positional_args.into_iter().take(2);
         let first_raw = iter.next();
         let second_raw = iter.next();
 
@@ -336,6 +362,9 @@ impl HasherApp {
 
         app.file_path = file_arg;
         app.refresh_target_size();
+        if let Some(choice) = parsed.algo {
+            app.algo_choice = choice;
+        }
 
         if !hash_arg.is_empty() {
             let hash_path = Path::new(&hash_arg);
@@ -346,7 +375,102 @@ impl HasherApp {
             }
         }
 
+        if let Some(err) = parsed.algo_error {
+            app.outcome = Some(AppOutcome::Error(err));
+        }
+
         app
+    }
+
+    fn try_prefill_expected_digest(
+        &mut self,
+        text: &str,
+        explicit_algo: Option<HashAlgorithm>,
+    ) -> bool {
+        let effective_override = explicit_algo.or_else(|| self.algo_choice.to_override());
+        let Ok(parsed) = parse_digest_str(text, effective_override) else {
+            return false;
+        };
+        self.expected_input = parsed.hex;
+        if (explicit_algo.is_some() || parsed.explicit_algo)
+            && self.algo_choice == AlgorithmChoice::Auto
+        {
+            self.algo_choice = AlgorithmChoice::Specific(parsed.algorithm);
+        }
+        true
+    }
+
+    fn apply_startup_mode(&mut self, ctx: &egui::Context) {
+        match (self.startup_mode, self.active_tab) {
+            (StartupMode::Normal, _) => {}
+            (StartupMode::Verify, ActiveTab::SingleFile) => {
+                if self.outcome.is_some() {
+                    return;
+                }
+                if self.clean_file_path().is_empty() {
+                    self.info_message =
+                        Some("Select a file and paste an expected hash to verify.".to_owned());
+                    return;
+                }
+                if self.expected_input.trim().is_empty() {
+                    match read_clipboard_digest_or_raw(self.algo_choice.to_override()) {
+                        Ok((text, explicit_algo))
+                            if self.try_prefill_expected_digest(&text, explicit_algo) =>
+                        {
+                            self.start_verification(ctx);
+                        }
+                        Ok(_) | Err(_) => {
+                            self.info_message = Some(
+                                "Clipboard has no valid hash. Paste an expected hash or load a checksum file to verify."
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                } else {
+                    self.start_verification(ctx);
+                }
+            }
+            (StartupMode::GetHash, ActiveTab::SingleFile) => {
+                if self.outcome.is_some() {
+                    return;
+                }
+                if self.clean_file_path().is_empty() {
+                    self.info_message =
+                        Some("Select a file to compute and copy its hash.".to_owned());
+                    return;
+                }
+                let Some((target_path, total_bytes)) = self.validate_single_target_file() else {
+                    return;
+                };
+                let algo = self.algo_choice.compute_algorithm();
+                self.launch_single_job(
+                    target_path,
+                    total_bytes,
+                    JobMode::ComputeOnly(algo),
+                    JobFinishAction::CopyHash,
+                    ctx,
+                );
+            }
+            (StartupMode::Verify, ActiveTab::BatchCheck) => {
+                if self.batch.error_message.is_some() || self.batch.rows.is_empty() {
+                    return;
+                }
+                let has_valid_expected = self.batch.rows.iter().any(|row| {
+                    let trimmed = row.expected_input.trim();
+                    !trimmed.is_empty()
+                        && parse_digest_str(trimmed, row.algo_choice.to_override()).is_ok()
+                });
+                if has_valid_expected {
+                    self.proceed_check_all_after_missing_check(ctx);
+                }
+            }
+            (StartupMode::GetHash, ActiveTab::BatchCheck) => {
+                if self.batch.error_message.is_some() || self.batch.rows.is_empty() {
+                    return;
+                }
+                self.start_batch_compute_only(ctx);
+            }
+        }
     }
 
     fn clean_file_path(&self) -> String {
@@ -491,7 +615,7 @@ impl HasherApp {
         target_path: PathBuf,
         total_bytes: u64,
         mode: JobMode,
-        save_after_finish: bool,
+        finish_action: JobFinishAction,
         ctx: &egui::Context,
     ) {
         let bytes_read = Arc::new(AtomicU64::new(0));
@@ -542,7 +666,7 @@ impl HasherApp {
             cancel_flag,
             started_at: Instant::now(),
             receiver,
-            save_after_finish,
+            finish_action,
         });
     }
 
@@ -564,7 +688,7 @@ impl HasherApp {
             }
         };
 
-        self.launch_single_job(target_path, total_bytes, mode, false, ctx);
+        self.launch_single_job(target_path, total_bytes, mode, JobFinishAction::None, ctx);
     }
 
     fn resolve_single_save_algorithm(&self) -> HashAlgorithm {
@@ -608,7 +732,7 @@ impl HasherApp {
                 target_path,
                 total_bytes,
                 JobMode::ComputeOnly(target_algo),
-                true,
+                JobFinishAction::SaveHash,
                 ctx,
             );
         }
@@ -699,11 +823,13 @@ impl HasherApp {
 
         match job.receiver.try_recv() {
             Ok(Ok(report)) => {
-                let save_after = job.save_after_finish;
+                let finish_action = job.finish_action;
                 self.running = None;
                 self.outcome = Some(AppOutcome::Report(report.clone()));
-                if save_after {
-                    self.begin_single_save_from_report(&report);
+                match finish_action {
+                    JobFinishAction::None => {}
+                    JobFinishAction::SaveHash => self.begin_single_save_from_report(&report),
+                    JobFinishAction::CopyHash => self.copy_to_clipboard(&report.actual),
                 }
             }
             Ok(Err(err_msg)) => {
@@ -1256,36 +1382,19 @@ impl HasherApp {
                 continue;
             }
 
-            let parsed = match parse_digest_str(trimmed, row.algo_choice.to_override()) {
-                Ok(p) => p,
+            let Some(parsed) = (match parse_digest_str(trimmed, row.algo_choice.to_override()) {
+                Ok(p) => Some(p),
                 Err(err) => {
                     row.state = BatchRowState::Error(format!("Invalid expected hash: {err}"));
-                    continue;
+                    None
                 }
+            }) else {
+                continue;
             };
 
-            let total_bytes = match std::fs::metadata(&row.path) {
-                Ok(meta) if meta.is_file() => {
-                    row.size_bytes = meta.len();
-                    meta.len()
-                }
-                Ok(_) => {
-                    row.state = BatchRowState::Error("Path is not a regular file.".to_owned());
-                    continue;
-                }
-                Err(err) => {
-                    row.state = BatchRowState::Error(format!("Cannot access file: {err}"));
-                    continue;
-                }
-            };
-
-            row.state = BatchRowState::Queued;
-            tasks.push(BatchTask {
-                row_id: row.id,
-                path: row.path.clone(),
-                kind: BatchTaskKind::Verify(parsed),
-                total_bytes,
-            });
+            if let Some(task) = build_batch_task(row, BatchTaskKind::Verify(parsed)) {
+                tasks.push(task);
+            }
         }
 
         if tasks.is_empty() {
@@ -1296,6 +1405,33 @@ impl HasherApp {
         }
 
         self.launch_batch_tasks(tasks, max_workers, ctx);
+    }
+
+    fn start_batch_compute_only(&mut self, ctx: &egui::Context) {
+        if self.batch.running.is_some() || self.batch.rows.is_empty() {
+            return;
+        }
+        self.batch.pending_confirm = None;
+        self.batch.pending_save = None;
+        self.batch.export_after_finish = false;
+        self.batch.error_message = None;
+
+        let mut tasks = Vec::new();
+        let mut total_bytes = 0u64;
+        for row in &mut self.batch.rows {
+            let algo = row.algo_choice.compute_algorithm();
+            if let Some(task) = build_batch_task(row, BatchTaskKind::ComputeOnly(algo)) {
+                total_bytes = total_bytes.saturating_add(task.total_bytes);
+                tasks.push(task);
+            }
+        }
+
+        if tasks.is_empty() {
+            return;
+        }
+
+        let workers = bounded_parallel_workers(total_bytes);
+        self.launch_batch_tasks(tasks, workers, ctx);
     }
 
     fn request_save_batch_hashes(&mut self, ctx: &egui::Context) {
@@ -1349,40 +1485,25 @@ impl HasherApp {
                 continue;
             }
             let trimmed = row.expected_input.trim();
-            let kind = if trimmed.is_empty() {
-                BatchTaskKind::ComputeOnly(row.algo_choice.compute_algorithm())
+            let Some(kind) = (if trimmed.is_empty() {
+                Some(BatchTaskKind::ComputeOnly(
+                    row.algo_choice.compute_algorithm(),
+                ))
             } else {
                 match parse_digest_str(trimmed, row.algo_choice.to_override()) {
-                    Ok(parsed) => BatchTaskKind::Verify(parsed),
+                    Ok(parsed) => Some(BatchTaskKind::Verify(parsed)),
                     Err(err) => {
                         row.state = BatchRowState::Error(format!("Invalid expected hash: {err}"));
-                        continue;
+                        None
                     }
                 }
+            }) else {
+                continue;
             };
 
-            let total_bytes = match std::fs::metadata(&row.path) {
-                Ok(meta) if meta.is_file() => {
-                    row.size_bytes = meta.len();
-                    meta.len()
-                }
-                Ok(_) => {
-                    row.state = BatchRowState::Error("Path is not a regular file.".to_owned());
-                    continue;
-                }
-                Err(err) => {
-                    row.state = BatchRowState::Error(format!("Cannot access file: {err}"));
-                    continue;
-                }
-            };
-
-            row.state = BatchRowState::Queued;
-            tasks.push(BatchTask {
-                row_id: row.id,
-                path: row.path.clone(),
-                kind,
-                total_bytes,
-            });
+            if let Some(task) = build_batch_task(row, kind) {
+                tasks.push(task);
+            }
         }
 
         if tasks.is_empty() {
@@ -3481,6 +3602,101 @@ fn render_drop_overlay(ctx: &egui::Context) {
     );
 }
 
+fn build_batch_task(row: &mut BatchRow, kind: BatchTaskKind) -> Option<BatchTask> {
+    let total_bytes = match std::fs::metadata(&row.path) {
+        Ok(meta) if meta.is_file() => {
+            row.size_bytes = meta.len();
+            meta.len()
+        }
+        Ok(_) => {
+            row.state = BatchRowState::Error("Path is not a regular file.".to_owned());
+            return None;
+        }
+        Err(err) => {
+            row.state = BatchRowState::Error(format!("Cannot access file: {err}"));
+            return None;
+        }
+    };
+    row.state = BatchRowState::Queued;
+    Some(BatchTask {
+        row_id: row.id,
+        path: row.path.clone(),
+        kind,
+        total_bytes,
+    })
+}
+
+struct ParsedStartupArgs {
+    mode: StartupMode,
+    algo: Option<AlgorithmChoice>,
+    algo_error: Option<String>,
+    positional_args: Vec<String>,
+}
+
+fn parse_startup_args<I>(args: I) -> ParsedStartupArgs
+where
+    I: IntoIterator<Item = String>,
+{
+    let raw_args: Vec<String> = args
+        .into_iter()
+        .map(|arg| strip_surrounding_quotes(&arg))
+        .filter(|arg| !arg.is_empty())
+        .collect();
+
+    let mut mode = StartupMode::Normal;
+    let mut algo = None;
+    let mut algo_error = None;
+    let mut positional_args = Vec::new();
+    let mut after_double_dash = false;
+
+    let mut arg_iter = raw_args.into_iter();
+    while let Some(arg) = arg_iter.next() {
+        if after_double_dash {
+            positional_args.push(arg);
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_double_dash = true,
+            "--verify" => mode = StartupMode::Verify,
+            "--get-hash" => mode = StartupMode::GetHash,
+            "--algo" => {
+                if let Some(val) = arg_iter.next() {
+                    match parse_algo_choice(&val) {
+                        Some(choice) => algo = Some(choice),
+                        None => algo_error = Some(format!("Unknown algorithm '{val}'.")),
+                    }
+                } else {
+                    algo_error = Some("Missing value for --algo.".to_owned());
+                }
+            }
+            _ if arg.starts_with("--algo=") => {
+                let val = &arg["--algo=".len()..];
+                match parse_algo_choice(val) {
+                    Some(choice) => algo = Some(choice),
+                    None => algo_error = Some(format!("Unknown algorithm '{val}'.")),
+                }
+            }
+            _ => positional_args.push(arg),
+        }
+    }
+
+    ParsedStartupArgs {
+        mode,
+        algo,
+        algo_error,
+        positional_args,
+    }
+}
+
+fn parse_algo_choice(raw: &str) -> Option<AlgorithmChoice> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        Some(AlgorithmChoice::Auto)
+    } else {
+        HashAlgorithm::from_alias(trimmed).map(AlgorithmChoice::Specific)
+    }
+}
+
 fn resolve_startup_pair(first: String, second: String) -> (String, String) {
     let first_path = Path::new(&first);
     let second_path = Path::new(&second);
@@ -3554,8 +3770,8 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::{
         ActiveTab, AlgorithmChoice, AppOutcome, BatchRow, BatchRowState, BatchRunPurpose,
-        HasherApp, PendingBatchConfirm, PendingBatchSave, PendingSingleSave, SaveNotice,
-        format_bytes, progress_fraction, strip_surrounding_quotes,
+        HasherApp, JobFinishAction, PendingBatchConfirm, PendingBatchSave, PendingSingleSave,
+        SaveNotice, StartupMode, format_bytes, progress_fraction, strip_surrounding_quotes,
     };
     use hasher::algo::{HashAlgorithm, hash_bytes};
     use hasher::batch::{
@@ -3964,6 +4180,240 @@ mod tests {
             Some(PendingBatchConfirm::LargeParallelBatch {
                 file_count: 5,
                 purpose: BatchRunPurpose::SaveHashes,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn startup_flags_verify_get_hash_algo_and_double_dash() {
+        let dir = TempDir::new().expect("tempdir");
+        let file_a = dir.path().join("payload.bin");
+        let file_b = dir.path().join("second.bin");
+        let dashed = dir.path().join("--verify");
+        std::fs::write(&file_a, b"alpha").expect("write");
+        std::fs::write(&file_b, b"beta").expect("write");
+        std::fs::write(&dashed, b"gamma").expect("write");
+
+        let verify_single =
+            HasherApp::from_args(["--verify".to_owned(), file_a.display().to_string()]);
+        assert_eq!(verify_single.startup_mode, StartupMode::Verify);
+        assert_eq!(verify_single.active_tab, ActiveTab::SingleFile);
+        assert_eq!(verify_single.file_path, file_a.display().to_string());
+        assert_eq!(verify_single.algo_choice, AlgorithmChoice::Auto);
+
+        let get_hash_single = HasherApp::from_args([
+            "--get-hash".to_owned(),
+            "--algo".to_owned(),
+            "blake3".to_owned(),
+            "--".to_owned(),
+            file_a.display().to_string(),
+        ]);
+        assert_eq!(get_hash_single.startup_mode, StartupMode::GetHash);
+        assert_eq!(get_hash_single.active_tab, ActiveTab::SingleFile);
+        assert_eq!(
+            get_hash_single.algo_choice,
+            AlgorithmChoice::Specific(HashAlgorithm::Blake3)
+        );
+        assert_eq!(get_hash_single.file_path, file_a.display().to_string());
+
+        let after_dd = HasherApp::from_args([
+            "--verify".to_owned(),
+            "--".to_owned(),
+            dashed.display().to_string(),
+        ]);
+        assert_eq!(after_dd.startup_mode, StartupMode::Verify);
+        assert_eq!(after_dd.file_path, dashed.display().to_string());
+
+        let batch_get = HasherApp::from_args([
+            "--get-hash".to_owned(),
+            "--algo=sha512".to_owned(),
+            file_a.display().to_string(),
+            file_b.display().to_string(),
+        ]);
+        assert_eq!(batch_get.startup_mode, StartupMode::GetHash);
+        assert_eq!(batch_get.active_tab, ActiveTab::BatchCheck);
+        assert_eq!(batch_get.batch.rows.len(), 2);
+        assert!(
+            batch_get
+                .batch
+                .rows
+                .iter()
+                .all(|r| r.algo_choice == AlgorithmChoice::Specific(HashAlgorithm::Sha512))
+        );
+
+        let bad_algo = HasherApp::from_args([
+            "--verify".to_owned(),
+            "--algo".to_owned(),
+            "not-an-algo".to_owned(),
+            file_a.display().to_string(),
+        ]);
+        assert!(matches!(bad_algo.outcome, Some(AppOutcome::Error(_))));
+    }
+
+    #[test]
+    fn clipboard_prefill_parses_valid_digests_and_rejects_invalid() {
+        let mut app = HasherApp::from_args(std::iter::empty::<String>());
+        let sha256 = hash_bytes(b"hello", HashAlgorithm::Sha256);
+        assert!(app.try_prefill_expected_digest(&sha256, None));
+        assert_eq!(app.expected_input, sha256);
+        assert_eq!(app.algo_choice, AlgorithmChoice::Auto);
+
+        let mut blake_app = HasherApp::from_args(std::iter::empty::<String>());
+        let b3 = hash_bytes(b"hello", HashAlgorithm::Blake3);
+        assert!(blake_app.try_prefill_expected_digest(&format!("blake3:{b3}"), None));
+        assert_eq!(blake_app.expected_input, b3);
+        assert_eq!(
+            blake_app.algo_choice,
+            AlgorithmChoice::Specific(HashAlgorithm::Blake3)
+        );
+
+        let mut multiline_b3_app = HasherApp::from_args(std::iter::empty::<String>());
+        assert!(multiline_b3_app.try_prefill_expected_digest(&b3, Some(HashAlgorithm::Blake3)));
+        assert_eq!(multiline_b3_app.expected_input, b3);
+        assert_eq!(
+            multiline_b3_app.algo_choice,
+            AlgorithmChoice::Specific(HashAlgorithm::Blake3)
+        );
+
+        let mut invalid_app = HasherApp::from_args(std::iter::empty::<String>());
+        invalid_app.expected_input = "keep-me".to_owned();
+        assert!(!invalid_app.try_prefill_expected_digest("not a digest", None));
+        assert!(!invalid_app.try_prefill_expected_digest("   ", None));
+        assert_eq!(invalid_app.expected_input, "keep-me");
+    }
+
+    #[test]
+    fn startup_mode_auto_starts_single_file_jobs() {
+        let dir = TempDir::new().expect("tempdir");
+        let f1 = dir.path().join("a.bin");
+        std::fs::write(&f1, b"alpha").expect("write");
+        let h1 = hash_bytes(b"alpha", HashAlgorithm::Sha256);
+        let ctx = eframe::egui::Context::default();
+
+        let mut get_single = HasherApp::from_args([
+            "--get-hash".to_owned(),
+            "--algo".to_owned(),
+            "blake3".to_owned(),
+            f1.display().to_string(),
+        ]);
+        get_single.apply_startup_mode(&ctx);
+        assert_eq!(
+            get_single.running.as_ref().map(|j| j.finish_action),
+            Some(JobFinishAction::CopyHash)
+        );
+        let b3_h1 = hash_bytes(b"alpha", HashAlgorithm::Blake3);
+        for _ in 0..100 {
+            get_single.poll_worker(&ctx);
+            if get_single.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(
+            get_single.outcome,
+            Some(AppOutcome::Report(ref rep)) if rep.actual == b3_h1 && rep.expected.is_none()
+        ));
+
+        let single_manifest = dir.path().join("a.sha256");
+        std::fs::write(&single_manifest, format!("{h1}  a.bin\n")).expect("write");
+        let mut verify_single = HasherApp::from_args([
+            "--verify".to_owned(),
+            f1.display().to_string(),
+            single_manifest.display().to_string(),
+        ]);
+        verify_single.apply_startup_mode(&ctx);
+        assert!(verify_single.running.is_some());
+        for _ in 0..100 {
+            verify_single.poll_worker(&ctx);
+            if verify_single.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(
+            verify_single.outcome,
+            Some(AppOutcome::Report(ref rep)) if rep.identical && rep.actual == h1
+        ));
+    }
+
+    #[test]
+    fn startup_mode_auto_starts_batch_jobs() {
+        let dir = TempDir::new().expect("tempdir");
+        let f1 = dir.path().join("a.bin");
+        let f2 = dir.path().join("b.bin");
+        std::fs::write(&f1, b"alpha").expect("write");
+        std::fs::write(&f2, b"beta").expect("write");
+        let h1 = hash_bytes(b"alpha", HashAlgorithm::Sha256);
+        let h2 = hash_bytes(b"beta", HashAlgorithm::Sha256);
+        let ctx = eframe::egui::Context::default();
+
+        let mut batch_no_manifest =
+            HasherApp::from_args(["--verify".to_owned(), dir.path().display().to_string()]);
+        batch_no_manifest.apply_startup_mode(&ctx);
+        assert_eq!(batch_no_manifest.active_tab, ActiveTab::BatchCheck);
+        assert!(batch_no_manifest.batch.running.is_none());
+
+        let manifest = dir.path().join("hashes.sha256");
+        std::fs::write(&manifest, format!("{h1} ./a.bin\n{h2} ./b.bin\n")).expect("write");
+        let mut batch_verify =
+            HasherApp::from_args(["--verify".to_owned(), dir.path().display().to_string()]);
+        batch_verify.apply_startup_mode(&ctx);
+        assert!(batch_verify.batch.running.is_some());
+        for _ in 0..100 {
+            batch_verify.poll_batch_worker(&ctx);
+            if batch_verify.batch.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            batch_verify.batch.rows.iter().all(|row| {
+                matches!(row.state, BatchRowState::Finished(ref rep) if rep.identical)
+            })
+        );
+
+        let mut batch_get = HasherApp::from_args([
+            "--get-hash".to_owned(),
+            f1.display().to_string(),
+            f2.display().to_string(),
+        ]);
+        batch_get.apply_startup_mode(&ctx);
+        assert!(batch_get.batch.running.is_some());
+        for _ in 0..100 {
+            batch_get.poll_batch_worker(&ctx);
+            if batch_get.batch.running.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(batch_get.batch.rows.iter().all(|row| {
+            matches!(row.state, BatchRowState::Finished(ref rep) if rep.expected.is_none())
+        }));
+
+        let mut large_verify = HasherApp::from_args(std::iter::empty::<String>());
+        large_verify.active_tab = ActiveTab::BatchCheck;
+        large_verify.startup_mode = StartupMode::Verify;
+        let per_file = (PARALLEL_LARGE_BATCH_BYTES / 5) + 1024;
+        for idx in 0..PARALLEL_WARN_FILE_COUNT {
+            let p = PathBuf::from(format!("large_verify_{idx}.bin"));
+            large_verify.batch.rows.push(BatchRow {
+                id: u64::try_from(idx + 1).expect("id"),
+                path: p.clone(),
+                canonical_key: p,
+                relative_label: format!("large_verify_{idx}.bin"),
+                size_bytes: per_file,
+                expected_input: h1.clone(),
+                algo_choice: AlgorithmChoice::Auto,
+                state: BatchRowState::Idle,
+            });
+        }
+        large_verify.apply_startup_mode(&ctx);
+        assert!(matches!(
+            large_verify.batch.pending_confirm,
+            Some(PendingBatchConfirm::LargeParallelBatch {
+                file_count: 5,
+                purpose: BatchRunPurpose::CheckAll,
                 ..
             })
         ));

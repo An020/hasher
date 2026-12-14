@@ -1,0 +1,35 @@
+{
+  "binaries": [
+    "hashcheck",
+    "hasher"
+  ],
+  "desktopEntry": {
+    "appId": "hasher",
+    "name": "Hasher",
+    "comment": "Hasher - Fast File Hash Verifier",
+    "iconName": "hasher",
+    "targetBinary": "hasher",
+    "categories": [
+      "Utility",
+      "Security"
+    ]
+  },
+  "contextMenuVerbs": [
+    {
+      "keyName": "VerifyHashWithHasher",
+      "slug": "hasher-verify",
+      "label": "Verify Hash with Hasher",
+      "commandBinary": "hasher",
+      "iconName": "hasher",
+      "arguments": "--verify"
+    },
+    {
+      "keyName": "GetHashWithHasher",
+      "slug": "hasher-get-hash",
+      "label": "Get Hash with Hasher",
+      "commandBinary": "hasher",
+      "iconName": "hasher",
+      "arguments": "--get-hash"
+    }
+  ]
+}

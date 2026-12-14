@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Hasher icon">
+  <defs>
+    <linearGradient id="shield-bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="shield-stroke" x1="20" y1="10" x2="108" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="hash-accent" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#5eead4"/>
+    </linearGradient>
+  </defs>
+
+  <path
+    d="M64 10 L108 26 V60 C108 88.5 89.2 109.2 64 118 C38.8 109.2 20 88.5 20 60 V26 Z"
+    fill="url(#shield-bg)"
+    stroke="url(#shield-stroke)"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+
+  <path
+    d="M64 18 L100 31.2 V60 C100 83.6 84.8 100.8 64 108.8 C43.2 100.8 28 83.6 28 60 V31.2 Z"
+    fill="none"
+    stroke="#38bdf8"
+    stroke-opacity="0.22"
+    stroke-width="1.5"
+    stroke-linejoin="round"
+  />
+
+  <g stroke="url(#hash-accent)" stroke-width="7.5" stroke-linecap="round">
+    <line x1="53" y1="38" x2="47" y2="86"/>
+    <line x1="77" y1="38" x2="71" y2="86"/>
+    <line x1="39" y1="53" x2="87" y2="53"/>
+    <line x1="37" y1="71" x2="85" y2="71"/>
+  </g>
+
+  <circle cx="91" cy="89" r="17" fill="#0f172a" stroke="#2dd4bf" stroke-width="3"/>
+  <path
+    d="M83.5 89.5 L88.8 94.8 L99 84"
+    fill="none"
+    stroke="#5eead4"
+    stroke-width="4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

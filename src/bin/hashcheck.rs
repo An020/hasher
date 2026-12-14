@@ -52,7 +52,7 @@ fn algo_value_parser() -> clap::builder::ValueParser {
 #[command(
     name = "hashcheck",
     version,
-    about = "Fast file hash verifier and digest calculator for Windows"
+    about = "Fast file hash verifier and digest calculator"
 )]
 #[allow(clippy::struct_excessive_bools)]
 struct Cli {
@@ -74,11 +74,11 @@ struct Cli {
     #[arg(short = 'c', long, value_name = "CHECKSUM_FILE")]
     check: Option<PathBuf>,
 
-    /// Interactive Explorer context-menu mode for a target file
+    /// Interactive context-menu verification mode for a target file
     #[arg(short = 'i', long, value_name = "FILE")]
     interactive: Option<PathBuf>,
 
-    /// Explorer quick-hash mode: pick algorithm (or all), compute digest, and copy to clipboard
+    /// Context-menu quick-hash mode: pick algorithm (or all), compute digest, and copy to clipboard
     #[arg(short = 'g', long, value_name = "FILE")]
     get_hash: Option<PathBuf>,
 
@@ -86,7 +86,7 @@ struct Cli {
     #[arg(long)]
     watch: bool,
 
-    /// Launch the native desktop GUI (`hasher.exe`) detached and exit immediately
+    /// Launch the native desktop GUI (`hasher`) detached and exit immediately
     #[arg(long)]
     gui: bool,
 
